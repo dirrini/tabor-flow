@@ -8,7 +8,7 @@ import type {
 } from "express";
 import { reconcileCheckout, type CheckoutKey } from "./billingEntitlements";
 
-import { asaasRequest, priceForCycle } from "./asaasClient";
+import { asaasRequest, priceForCycle, PriceChangedError } from "./asaasClient";
 import { currentSubscription, locateSubscription, reconcileSubscription, type SubscriptionDetails } from "./asaasSubscriptions";
 export { createAsaasCheckout, cancelPremiumSubscription } from "./asaasSubscriptions";
 import { prisma } from "./prisma";
@@ -75,8 +75,11 @@ export async function createAsaasPixPayment(
     customerEmail: string;
     cpfCnpj: string;
     billingCycle: BillingCycle;
+    acceptedAmount: number;
   }
 ) {
+  const amount = priceForCycle(input.billingCycle);
+  if (input.acceptedAmount !== amount) throw new PriceChangedError();
   if (await currentSubscription(input.tenantId)) throw new Error("A subscription already exists.");
   const tenant =
     await prisma.tenant.findUnique({
@@ -130,8 +133,6 @@ export async function createAsaasPixPayment(
     });
   }
 
-  const amount =
-    priceForCycle(input.billingCycle);
   const externalReference =
     `taborflow-${input.tenantId}-${randomUUID()}`;
   const dueDate =

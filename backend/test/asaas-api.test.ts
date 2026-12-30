@@ -2,7 +2,11 @@ import './setup';
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
+import { ApolloServer } from "@apollo/server";
 
+import type { GraphQLContext } from "../src/graphql/context";
+import { resolvers } from "../src/graphql/resolvers";
+import { typeDefs } from "../src/graphql/schemas";
 import {
   createAsaasCheckout,
   createAsaasPixPayment,
@@ -15,12 +19,45 @@ const apiUrl = "https://asaas.test/v3";
 const appUrl = "https://taborflow.test";
 const apiKey = "test-api-key";
 
-Object.assign(process.env, {
+const defaultConfig = {
   ASAAS_API_URL: apiUrl + "/",
   ASAAS_API_KEY: apiKey,
+  ASAAS_WEBHOOK_TOKEN: "test-webhook-token",
   APP_URL: appUrl + "/",
-  PREMIUM_MONTHLY_PRICE: "29.90",
-  PREMIUM_ANNUAL_PRICE: "299.00"
+  PREMIUM_MONTHLY_PRICE: "5.99",
+  PREMIUM_ANNUAL_PRICE: "59.90"
+};
+Object.assign(process.env, defaultConfig);
+
+test("anonymous visitors can read prices without Asaas credentials and invalid prices are unavailable", async t => {
+  t.after(() => { Object.assign(process.env, defaultConfig); });
+  delete process.env.ASAAS_API_KEY;
+  delete process.env.ASAAS_WEBHOOK_TOKEN;
+  const server = new ApolloServer<GraphQLContext>({ typeDefs, resolvers });
+  t.after(() => server.stop());
+  async function prices() {
+    const { body } = await server.executeOperation<{
+      premiumPrices: { monthly: number | null; annual: number | null }
+    }>(
+      { query: "{ premiumPrices { monthly annual } }" },
+      { contextValue: { currentUser: null, currentIntegration: null } }
+    );
+    assert.equal(body.kind, "single");
+    assert.equal(body.singleResult.errors, undefined);
+    return { ...body.singleResult.data?.premiumPrices };
+  }
+  assert.deepEqual(await prices(), { monthly: 5.99, annual: 59.9 });
+  delete process.env.PREMIUM_MONTHLY_PRICE;
+  delete process.env.PREMIUM_ANNUAL_PRICE;
+  assert.deepEqual(await prices(), { monthly: 5.99, annual: 59.9 });
+  process.env.PREMIUM_MONTHLY_PRICE = "6,50";
+  process.env.PREMIUM_ANNUAL_PRICE = "";
+  assert.deepEqual(await prices(), { monthly: 6.5, annual: null });
+  process.env.PREMIUM_ANNUAL_PRICE = "60.50";
+  for (const invalid of ["invalid", "5.999", "-1", "0"]) {
+    process.env.PREMIUM_MONTHLY_PRICE = invalid;
+    assert.deepEqual(await prices(), { monthly: null, annual: 60.5 });
+  }
 });
 
 async function createTenant(t: TestContext) {
@@ -72,11 +109,11 @@ test("card checkout uses the annual price and reuses the active session", async 
     { method: "POST", path: "/checkouts", reply: { id, link, status: "ACTIVE" } }
   ]);
 
-  const input = { tenantId, billingCycle: "YEARLY", acceptedAmount: 299 } as const;
-  await assert.rejects(createAsaasCheckout({ ...input, acceptedAmount: 298 }), /price/);
+  const input = { tenantId, billingCycle: "YEARLY", acceptedAmount: 59.9 } as const;
+  await assert.rejects(createAsaasCheckout({ ...input, acceptedAmount: 299 }), /price/);
   const [session, concurrent] = await Promise.all([createAsaasCheckout(input), createAsaasCheckout(input)]);
   assert.deepEqual(session, concurrent);
-  await assert.rejects(createAsaasCheckout({ ...input, acceptedAmount: 298 }), /price/);
+  await assert.rejects(createAsaasCheckout({ ...input, acceptedAmount: 299 }), /price/);
   assert.deepEqual(session, { id, url: link });
   assert.deepEqual(await createAsaasCheckout(input), session);
 
@@ -86,7 +123,7 @@ test("card checkout uses the annual price and reuses the active session", async 
   assert.equal(body.subscription.cycle, "YEARLY");
   assert.equal(body.items.length, 1);
   assert.equal(body.items[0].quantity, 1);
-  assert.equal(body.items[0].value, 299);
+  assert.equal(body.items[0].value, 59.9);
   assert.deepEqual(body.callback, {
     successUrl: `${appUrl}/app/workspace?checkout=success`,
     cancelUrl: `${appUrl}/app/workspace?checkout=cancel`,
@@ -98,7 +135,7 @@ test("card checkout uses the annual price and reuses the active session", async 
   assert.equal(checkout.tenantId, tenantId);
   assert.equal(checkout.status, "PENDING");
   assert.equal(checkout.billingCycle, "YEARLY");
-  assert.equal(checkout.amount, 299);
+  assert.equal(checkout.amount, 59.9);
   assert.equal(checkout.externalReference, body.externalReference);
   assert.equal(checkout.asaasSubscriptionId, null);
 });
@@ -130,6 +167,28 @@ const customer = {
   cpfCnpj: "00000000000"
 };
 
+test("Pix and card report PRICE_CHANGED before registering a customer or creating a charge", async t => {
+  const tenantId = await createTenant(t);
+  const admin = await prisma.user.create({
+    data: { tenantId, name: "Admin", email: randomUUID() + "@example.test", emailVerifiedAt: new Date(), role: "ADMIN" }
+  });
+  mockAsaas(t, []);
+  const server = new ApolloServer<GraphQLContext>({ typeDefs, resolvers });
+  t.after(() => server.stop());
+  for (const query of [
+    'mutation { createPremiumPixPayment(billingCycle: "MONTHLY", cpfCnpj: "00000000000", acceptedAmount: 49.90) { id } }',
+    'mutation { createPremiumCheckout(billingCycle: "YEARLY", autoRenew: true, acceptedAmount: 499) { id } }'
+  ]) {
+    const { body } = await server.executeOperation(
+      { query }, { contextValue: { currentUser: admin, currentIntegration: null } }
+    );
+    assert.equal(body.kind, "single");
+    assert.equal(body.singleResult.errors?.[0]?.extensions?.code, "PRICE_CHANGED");
+  }
+  assert.equal(await prisma.billingCheckout.count({ where: { tenantId } }), 0);
+  assert.equal(await prisma.billingSubscription.count({ where: { tenantId } }), 0);
+});
+
 test("Pix creates a customer, returns a QR code and activates only the paying tenant", async (t) => {
   const tenantId = await createTenant(t);
   const otherId = await createTenant(t);
@@ -147,10 +206,10 @@ test("Pix creates a customer, returns a QR code and activates only the paying te
     { method: "POST", path: "/payments", reply: pending },
     { method: "GET", path: `${path}/pixQrCode`, reply: qr },
     { method: "GET", path, reply: pending },
-    { method: "GET", path, reply: { id, status: "RECEIVED", value: 29.9 } }
+    { method: "GET", path, reply: { id, status: "RECEIVED", value: 5.99 } }
   ]);
   const payment = await createAsaasPixPayment({
-    tenantId, billingCycle: "MONTHLY", ...customer
+    tenantId, billingCycle: "MONTHLY", acceptedAmount: 5.99, ...customer
   });
   assert.deepEqual(payment, { ...pending, ...qr });
   const registration = await requests[0].json();
@@ -161,7 +220,7 @@ test("Pix creates a customer, returns a QR code and activates only the paying te
   const body = await requests[1].json();
   assert.equal(body.customer, customerId);
   assert.equal(body.billingType, "PIX");
-  assert.equal(body.value, 29.9);
+  assert.equal(body.value, 5.99);
   assert.match(body.dueDate, /^\d{4}-\d{2}-\d{2}$/);
 
   await assert.rejects(getAsaasPaymentStatus(otherId, id), /Payment not found/);
@@ -182,7 +241,7 @@ test("Pix creates a customer, returns a QR code and activates only the paying te
   });
   assert.equal(checkout.externalReference, body.externalReference);
   assert.equal(checkout.paymentMethod, "PIX");
-  assert.equal(checkout.amount, 29.9);
+  assert.equal(checkout.amount, 5.99);
   assert.ok(checkout.entitlementAppliedAt);
 });
 
@@ -202,7 +261,7 @@ test("Pix reuses the saved customer after a rejected payment without granting Pr
       reply: { encodedImage: "dGVzdA==", payload: "test-pix-payload" }
     }
   ]);
-  const input = { tenantId, billingCycle: "MONTHLY", ...customer } as const;
+  const input = { tenantId, billingCycle: "MONTHLY", acceptedAmount: 5.99, ...customer } as const;
   await assert.rejects(createAsaasPixPayment(input), /Payment rejected/);
   assert.equal(await prisma.billingCheckout.count({ where: { tenantId } }), 0);
   const retry = await createAsaasPixPayment(input);
@@ -218,7 +277,7 @@ test("card checkout rejects a response without a payment link", async (t) => {
   mockAsaas(t, [
     { method: "POST", path: "/checkouts", reply: { id: `chk_${randomUUID()}` } }
   ]);
-  await assert.rejects(createAsaasCheckout({ tenantId, billingCycle: "MONTHLY", acceptedAmount: 29.9 }), /checkout/i);
+  await assert.rejects(createAsaasCheckout({ tenantId, billingCycle: "MONTHLY", acceptedAmount: 5.99 }), /checkout/i);
   assert.equal(await prisma.billingCheckout.count({ where: { tenantId } }), 0);
 });
 
@@ -231,7 +290,7 @@ test("Pix remains reconcilable when the QR request fails after payment creation"
     { method: "GET", path: `/payments/${id}/pixQrCode`, status: 503, reply: {} }
   ]);
   await assert.rejects(createAsaasPixPayment({
-    ...customer, tenantId, billingCycle: "MONTHLY"
+    ...customer, tenantId, billingCycle: "MONTHLY", acceptedAmount: 5.99
   }), /503/);
   const checkout = await prisma.billingCheckout.findUniqueOrThrow({
     where: { asaasPaymentId: id }

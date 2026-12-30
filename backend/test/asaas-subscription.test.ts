@@ -132,7 +132,7 @@ test("renewal follows the Brazilian calendar in short months and leap years", ()
 });
 
 for (const cycle of ["MONTHLY", "YEARLY"] as const) {
-  test(`${cycle} renewals grant once per payment and a refund removes only that period`, async t => {
+  test(`${cycle} renewals keep the agreed price, grant once per payment and refund only that period`, async t => {
     const { tenantId, tenant, post, payment, subscription, checkout, row } = await fixture(t, cycle);
     await post("CHECKOUT_PAID", { checkout });
     assert.equal((await tenant()).plan, "FREE");
@@ -152,6 +152,12 @@ for (const cycle of ["MONTHLY", "YEARLY"] as const) {
     });
     assert.ok(firstGrant.entitlementAppliedAt);
     assert.deepEqual(initial.premiumExpiresAt, nextSubscriptionExpiry(firstGrant.entitlementAppliedAt, cycle, firstGrant.entitlementAppliedAt));
+
+    // A catalog change applies to new purchases only.
+    const variable = cycle === "MONTHLY" ? "PREMIUM_MONTHLY_PRICE" : "PREMIUM_ANNUAL_PRICE";
+    const original = process.env[variable]!;
+    t.after(() => { process.env[variable] = original; });
+    process.env[variable] = cycle === "MONTHLY" ? "5.99" : "59.90";
     const second = payment();
     await post("PAYMENT_CREATED", { payment: { ...second, status: "PENDING" } });
     assert.deepEqual((await tenant()).premiumExpiresAt, initial.premiumExpiresAt);
@@ -164,6 +170,7 @@ for (const cycle of ["MONTHLY", "YEARLY"] as const) {
       post("PAYMENT_RECEIVED", { payment: { ...second, status: "RECEIVED" } })
     ]);
     assert.equal([a, b].filter(result => result.duplicate).length, 1);
+    assert.equal((await row()).amount, subscription.value);
     assert.deepEqual((await tenant()).premiumExpiresAt, nextSubscriptionExpiry(initial.premiumExpiresAt, cycle, firstGrant.entitlementAppliedAt));
     const rows = await prisma.billingCheckout.findMany({ where: { tenantId } });
     assert.equal(rows.length, 2);
