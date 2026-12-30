@@ -4,8 +4,9 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "dev:docker": "prisma migrate deploy && npm run dev",
+    "dev:docker": "prisma generate && prisma migrate deploy && npm run dev",
     "build": "tsup src/server.ts --format esm --platform node --target node22 --out-dir dist --clean",
+    "test": "node --import tsx --test test/*.test.ts",
     "start": "node dist/server.js",
     "start:migrated": "prisma migrate deploy && npm start",
     "studio": "dotenv -e .env.local -- prisma studio",

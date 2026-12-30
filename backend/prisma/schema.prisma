@@ -58,9 +58,63 @@ model Tenant {
   id        Int       @id @default(autoincrement())
   name      String
   slug      String    @unique
+  plan      String    @default("FREE")
+  subscriptionStatus String @default("INACTIVE")
+  premiumExpiresAt DateTime?
+  asaasCustomerId String? @unique
   createdAt DateTime  @default(now())
   users     User[]
   projects  Project[]
+  billingCheckouts BillingCheckout[]
+  billingSubscriptions BillingSubscription[]
+}
+
+model BillingSubscription {
+  id                  Int      @id @default(autoincrement())
+  tenantId            Int
+  tenant              Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  asaasCheckoutId     String   @unique
+  asaasSubscriptionId String?  @unique
+  externalReference   String   @unique
+  checkoutUrl         String
+  billingCycle        String
+  amount              Float
+  status              String   @default("PENDING")
+  createdAt           DateTime @default(now())
+  canceledAt          DateTime?
+  payments            BillingCheckout[]
+
+  @@index([tenantId, status])
+}
+
+model BillingCheckout {
+  id                Int      @id @default(autoincrement())
+  tenantId          Int
+  tenant            Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  asaasCheckoutId   String   @unique
+  asaasPaymentId    String?  @unique
+  externalReference String   @unique
+  billingCycle      String
+  amount            Float
+  paymentMethod     String   @default("CARD")
+  subscriptionId    Int?
+  subscription      BillingSubscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+  status            String   @default("ACTIVE")
+  checkoutUrl       String
+  entitlementAppliedAt DateTime?
+  previousPremiumExpiresAt DateTime?
+  lastChargebackEventAt DateTime?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([tenantId, status])
+  @@index([tenantId, entitlementAppliedAt])
+}
+
+model BillingWebhookEvent {
+  id          String   @id
+  eventType   String
+  processedAt DateTime @default(now())
 }
 
 model ProjectUser {

@@ -9,7 +9,50 @@ export const authSchema = `#graphql
     tenant: Tenant!
   }
 
-  type Tenant { id: ID!, name: String!, slug: String! }
+  type Tenant {
+    id: ID!
+    name: String!
+    slug: String!
+    plan: String!
+    subscriptionStatus: String!
+    premiumSubscription: PremiumSubscription
+    premiumExpiresAt: String
+    usage: WorkspacePlanUsage!
+  }
+
+  type PremiumSubscription {
+    id: ID!
+    status: String!
+    billingCycle: String!
+    amount: Float!
+  }
+
+  type WorkspacePlanUsage {
+    users: Int!
+    userLimit: Int
+    activeProjects: Int!
+    activeProjectLimit: Int
+    consolidatedTimeline: Boolean!
+  }
+
+  type CheckoutSession {
+    id: String!
+    url: String!
+  }
+
+  type PixPayment {
+    id: String!
+    encodedImage: String!
+    payload: String!
+    expirationDate: String
+    status: String!
+  }
+
+  type PaymentStatus {
+    id: String!
+    status: String!
+    paid: Boolean!
+  }
 
   type AuthPayload {
     token: String!
@@ -19,6 +62,9 @@ export const authSchema = `#graphql
   extend type Query {
     me: User
     users: [User!]!
+    premiumPaymentStatus(
+      paymentId: String!
+    ): PaymentStatus!
   }
 
   input CreateUserInput {
@@ -49,6 +95,12 @@ export const authSchema = `#graphql
     verifyEmail(token: String!): Boolean!
     resendVerificationEmail: Boolean!
     acceptInvitation(token: String!, password: String!): AuthPayload!
+    createPremiumCheckout(billingCycle: String!, autoRenew: Boolean!, acceptedAmount: Float!): CheckoutSession!
+    cancelPremiumSubscription(id: ID!, expectedStatus: String!): Boolean!
+    createPremiumPixPayment(
+      billingCycle: String!
+      cpfCnpj: String!
+    ): PixPayment!
 
     createUser(
       input: CreateUserInput!
@@ -58,6 +110,8 @@ export const authSchema = `#graphql
       id: ID!
       input: UpdateUserInput!
     ): User!
+
+    deleteUser(id: ID!): Boolean!
 
     updateMyPassword(
       input: UpdateMyPasswordInput!
