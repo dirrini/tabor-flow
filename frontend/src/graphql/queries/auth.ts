@@ -52,6 +52,87 @@ export const ME_QUERY = gql`
       email
       role
       emailVerified
+      tenant {
+        id
+        name
+        slug
+        plan
+        subscriptionStatus
+        premiumExpiresAt
+        usage {
+          users
+          userLimit
+          activeProjects
+          activeProjectLimit
+          consolidatedTimeline
+        }
+      }
+    }
+  }
+`;
+
+export const WORKSPACE_BILLING_QUERY = gql`
+  query WorkspaceBilling {
+    me {
+      id
+      role
+      tenant {
+        id
+        name
+        slug
+        plan
+        subscriptionStatus
+        premiumExpiresAt
+        premiumSubscription { id status billingCycle amount }
+        usage { users userLimit activeProjects activeProjectLimit consolidatedTimeline }
+      }
+    }
+  }
+`;
+
+export const CREATE_PREMIUM_CHECKOUT_MUTATION = gql`
+  mutation CreatePremiumCheckout($billingCycle: String!, $amount: Float!) {
+    createPremiumCheckout(billingCycle: $billingCycle, autoRenew: true, acceptedAmount: $amount) {
+      id
+      url
+    }
+  }
+`;
+
+export const CANCEL_PREMIUM_SUBSCRIPTION_MUTATION = gql`
+  mutation CancelPremiumSubscription($id: ID!, $status: String!) {
+    cancelPremiumSubscription(id: $id, expectedStatus: $status)
+  }
+`;
+
+export const CREATE_PREMIUM_PIX_PAYMENT_MUTATION = gql`
+  mutation CreatePremiumPixPayment(
+    $billingCycle: String!
+    $cpfCnpj: String!
+  ) {
+    createPremiumPixPayment(
+      billingCycle: $billingCycle
+      cpfCnpj: $cpfCnpj
+    ) {
+      id
+      encodedImage
+      payload
+      expirationDate
+      status
+    }
+  }
+`;
+
+export const PREMIUM_PAYMENT_STATUS_QUERY = gql`
+  query PremiumPaymentStatus(
+    $paymentId: String!
+  ) {
+    premiumPaymentStatus(
+      paymentId: $paymentId
+    ) {
+      id
+      status
+      paid
     }
   }
 `;
@@ -86,6 +167,12 @@ export const UPDATE_USER_MUTATION = gql`
       email
       role
     }
+  }
+`;
+
+export const DELETE_USER_MUTATION = gql`
+  mutation DeleteUser($id: ID!) {
+    deleteUser(id: $id)
   }
 `;
 

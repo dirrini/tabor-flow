@@ -21,10 +21,16 @@ Production: [https://tabor-flow.dirrini.tech](https://tabor-flow.dirrini.tech)
 - Project portfolio dashboard
 - Project, task, product, and user management
 - Administrator role with inherited project manager capabilities
+- Free and Premium workspace plans with administrator-only plan management
+- Server-enforced Free plan limits of 5 users and 3 active projects
+- Workspace usage meters with upgrade feedback when a plan limit is reached
+- Member removal and pending invitation revocation to release user allowance
 - Project status and progress tracking
 - User assignment to projects and tasks
 - Estimated start and end dates for assignments
 - Interactive team Timeline with project, user, status, and date filters
+- Free single-project health reports with task, team, progress, and overdue metrics
+- Premium portfolio and team workload reports with status filters and CSV exports
 - Responsive desktop and mobile navigation
 - User profile and password management
 
@@ -76,6 +82,9 @@ tabor-flow/
 |   |-- src/components/      # Shared interface components
 |   |-- src/pages/           # Landing, authentication, and workspace pages
 |   `-- Dockerfile.dev       # Local development image
+|-- postgres/
+|   |-- .env.example         # Local PostgreSQL environment template
+|   `-- Dockerfile           # Local PostgreSQL image
 |-- docker-compose.yml
 `-- README.md
 ```
@@ -86,6 +95,14 @@ tabor-flow/
 
 - Docker Desktop or Docker Engine
 - Docker Compose
+
+Create the local environment files before starting the stack:
+
+```bash
+cp backend/.env.example backend/.env.local
+cp frontend/.env.example frontend/.env.local
+cp postgres/.env.example postgres/.env.local
+```
 
 Start the application:
 
@@ -157,6 +174,11 @@ Production builds can be validated with `npm run build` inside both `frontend` a
 | `APP_URL` | Public frontend URL used to generate email verification links |
 | `RESEND_API_KEY` | Resend API key used for transactional email |
 | `RESEND_FROM_EMAIL` | Sender name and address on a domain verified by Resend |
+| `ASAAS_API_KEY` | Asaas API key; use a Sandbox key outside production |
+| `ASAAS_API_URL` | Asaas API base URL; Sandbox uses `https://api-sandbox.asaas.com/v3` |
+| `ASAAS_WEBHOOK_TOKEN` | Long random token validated from the `asaas-access-token` webhook header |
+| `PREMIUM_MONTHLY_PRICE` | Authoritative monthly checkout price in BRL |
+| `PREMIUM_ANNUAL_PRICE` | Authoritative annual checkout price in BRL |
 | `SEED_INTEGRATION_CLIENT_ID` | Optional external integration client identifier |
 | `SEED_INTEGRATION_CLIENT_SECRET` | Optional external integration secret |
 | `SEED_INTEGRATION_SCOPES` | Optional integration scopes |
@@ -167,6 +189,8 @@ Production builds can be validated with `npm run build` inside both `frontend` a
 | --- | --- |
 | `VITE_API_URL` | Complete GraphQL endpoint exposed to the browser |
 | `VITE_GOOGLE_CLIENT_ID` | OAuth Web Client ID used by Google Identity Services |
+| `VITE_PREMIUM_MONTHLY_PRICE` | Premium monthly price in BRL; leave empty while pricing is being defined |
+| `VITE_PREMIUM_ANNUAL_PRICE` | Premium annual price in BRL; leave empty while pricing is being defined |
 
 The frontend and backend must use the same Google OAuth Web Client ID. Add both local and production frontend origins to **Google Auth Platform > Clients > Authorized JavaScript origins**.
 
@@ -228,6 +252,64 @@ Production application secrets remain in Google Cloud Secret Manager and are not
 Registration creates an organization tenant and its first administrator. The tenant identifier is stored with users and tenant-owned records and is included in signed authentication tokens. Backend resolvers scope queries and authorization checks to that tenant.
 
 Signing in with Google using an email that already exists accesses the existing user and tenant instead of creating a duplicate workspace.
+
+Each tenant starts on the `FREE` plan. The workspace creator can view plan information and start a Premium checkout from the profile menu. Payment activation is synchronized through the Asaas API and authenticated, idempotent webhooks.
+
+Free workspaces can have up to five users, including pending invitations, and three projects whose status is not `COMPLETED`. These limits are enforced by GraphQL mutations, so they cannot be bypassed by calling the API directly. Existing data remains available if Premium expires; the workspace must complete projects, reduce usage, or renew Premium before creating resources above the Free allowance.
+
+Reports follow the same plan boundary. Every workspace can generate a live health report for one selected project. An active Premium plan unlocks the tenant-scoped portfolio overview, workload by person, status filtering, and CSV exports. Premium authorization is enforced on the `portfolioReport` GraphQL query rather than only hidden in the frontend.
+
+## Asaas billing
+
+New Premium card checkouts use [Asaas recurring checkout](https://docs.asaas.com/docs/checkout-com-assinatura-recorrente) with a monthly or yearly cycle. An admin accepts the price and automatic renewal in Workspace and enters card details on the hosted checkout. Asaas schedules future charges. Existing one-time purchases keep their original terms. Pix QR payments remain single purchases without automatic debits. The first Pix payment sends the CPF/CNPJ to Asaas without storing it in TaborFlow. Keep the frontend price settings aligned with the authoritative backend `PREMIUM_*_PRICE` values.
+
+One workspace can have one open checkout or active subscription. Admins can resume a pending checkout, cancel it, or stop renewal with `cancelPremiumSubscription`. Removing an active subscription in Asaas stops further billing and removes outstanding unpaid charges. It never requests a refund. The workspace keeps its paid access until `premiumExpiresAt`. An admin can subscribe again once that period ends. The nullable `Tenant.premiumSubscription` tracks ongoing renewal independently of `subscriptionStatus`, which describes access.
+
+Each approved payment extends Premium by one month or one year. Pix polling and webhook processing take the same PostgreSQL transaction lock per workspace before reading a purchase. Duplicate events and simultaneous approvals cannot grant the same purchase twice. The backend sends `User-Agent: TaborFlow/1.0` with each Asaas request.
+
+Apply the database migrations, regenerate Prisma, enable subscription read and removal on the Asaas key, and deploy the API before the frontend. Older clients must reload to send the required `autoRenew: true` and `acceptedAmount` confirmation. Cancellation verifies the subscription ID and expected status to protect against stale tabs. Configure the Asaas webhook for the following endpoint.
+
+```text
+https://YOUR_API_HOST/webhooks/asaas
+```
+
+Use the same authentication token stored in `ASAAS_WEBHOOK_TOKEN`. Subscribe to all of the following events in each environment.
+
+| Purpose | Asaas events |
+| --- | --- |
+| Card checkout | `CHECKOUT_CREATED`, `CHECKOUT_PAID`, `CHECKOUT_CANCELED`, `CHECKOUT_EXPIRED` |
+| Subscriptions | `SUBSCRIPTION_CREATED`, `SUBSCRIPTION_UPDATED`, `SUBSCRIPTION_INACTIVATED`, `SUBSCRIPTION_DELETED` |
+| Payment and settlement | `PAYMENT_CREATED`, `PAYMENT_CONFIRMED`, `PAYMENT_RECEIVED`, `PAYMENT_OVERDUE` |
+| Refunds | `PAYMENT_REFUNDED`, `PAYMENT_PARTIALLY_REFUNDED` |
+| Chargebacks | `PAYMENT_CHARGEBACK_REQUESTED`, `PAYMENT_CHARGEBACK_DISPUTE`, `PAYMENT_AWAITING_CHARGEBACK_REVERSAL` |
+
+For subscriptions, each distinct payment ID grants one period on `PAYMENT_CONFIRMED` or `PAYMENT_RECEIVED`. Checkout completion, subscription creation, future invoices and browser redirects do not grant access. The backend links recurring payments by subscription ID and can look up the original checkout session through Asaas. Legacy single card purchases still use `CHECKOUT_PAID`. Pix uses `PAYMENT_RECEIVED` or a verified `RECEIVED` response.
+
+Full refunds permanently remove the affected period. Partial refunds retain access. An open chargeback suspends the disputed period until the reversal is confirmed or the payment is received again. The backend recalculates access from the original dates of valid purchases, preserving other renewals. Processing these notifications does not initiate refunds or file disputes with Asaas.
+
+### Automated billing tests
+
+Run the tests against a dedicated, disposable PostgreSQL database. The suite requires a loopback host and a database name ending in `_test`. It uses a local Express server and mocks outbound Asaas requests. The following PowerShell example runs from the repository root with Docker and Node.js 22 or 24 installed.
+
+```powershell
+docker run --rm --detach --name taborflow-billing-test --publish 127.0.0.1:55432:5432 --env POSTGRES_PASSWORD=test-only --env POSTGRES_DB=taborflow_test postgres:16-alpine
+Set-Location backend
+npm ci
+npx prisma generate
+$env:TEST_DATABASE_URL = "postgresql://postgres:test-only@127.0.0.1:55432/taborflow_test"
+# Wait until PostgreSQL is ready before running the migrations.
+$previousDatabase = $env:DATABASE_URL
+try {
+  $env:DATABASE_URL = $env:TEST_DATABASE_URL
+  npx prisma migrate deploy
+  if ($LASTEXITCODE -eq 0) { npm test }
+} finally {
+  $env:DATABASE_URL = $previousDatabase
+  docker stop taborflow-billing-test
+}
+```
+
+The develop workflow runs migrations and tests on PostgreSQL 16. Before enabling production billing, verify card checkout, Pix and event delivery in the [Asaas Sandbox](https://docs.asaas.com/docs/testando-em-sandbox).
 
 ## Author
 
