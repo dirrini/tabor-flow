@@ -7,6 +7,7 @@ import {
 } from "../../lib/auth";
 import {
   requireAuth,
+  requireAdmin,
   requireAuthenticatedUser,
   requireUserManager,
   type GraphQLContext
@@ -19,6 +20,19 @@ import {
   verifyEmailVerificationToken,
   verifyInvitationToken
 } from "../../lib/emailVerification";
+import {
+  createAsaasCheckout,
+  cancelPremiumSubscription,
+  createAsaasPixPayment,
+  getAsaasPaymentStatus,
+  type BillingCycle
+} from "../../lib/asaas";
+import { currentSubscription } from "../../lib/asaasSubscriptions";
+import {
+  ensureCanCreateUser,
+  getWorkspacePlanUsage,
+  lockTenantPlanUsage
+} from "../../lib/planLimits";
 
 const googleClient = new OAuth2Client();
 
@@ -33,8 +47,55 @@ const manageableRoles = [
 ];
 
 export const authResolver = {
+  Tenant: {
+    premiumSubscription: (tenant: { id: number }) => currentSubscription(tenant.id),
+    usage: (tenant: { id: number }) =>
+      getWorkspacePlanUsage(tenant.id),
+    premiumExpiresAt: (
+      tenant: {
+        premiumExpiresAt: Date | null;
+      }
+    ) =>
+      tenant.premiumExpiresAt
+        ?.toISOString() ?? null
+  },
   User: {
-    tenant: (user: { tenantId: number }) => prisma.tenant.findUnique({ where: { id: user.tenantId } }),
+    tenant: async (
+      user: {
+        tenantId: number;
+      }
+    ) => {
+      const tenant =
+        await prisma.tenant.findUnique({
+          where: {
+            id: user.tenantId
+          }
+        });
+
+      if (
+        tenant?.plan === "PREMIUM" &&
+        tenant.premiumExpiresAt &&
+        tenant.premiumExpiresAt <=
+          new Date()
+      ) {
+        // A payment may have renewed this workspace since the first read.
+        await prisma.tenant.updateMany({
+          where: {
+            id: tenant.id,
+            plan: "PREMIUM",
+            premiumExpiresAt: { lte: new Date() }
+          },
+          data: {
+            plan: "FREE",
+            subscriptionStatus:
+              "EXPIRED"
+          }
+        });
+        return prisma.tenant.findUnique({ where: { id: tenant.id } });
+      }
+
+      return tenant;
+    },
     emailVerified: (user: { emailVerifiedAt: Date | null }) => Boolean(user.emailVerifiedAt)
   },
   Query: {
@@ -68,6 +129,37 @@ export const authResolver = {
           createdAt: "desc"
         }
       });
+    },
+    premiumPaymentStatus: async (
+      _: unknown,
+      args: {
+        paymentId: string;
+      },
+      context: GraphQLContext
+    ) => {
+      const currentUser =
+        requireAdmin(context);
+
+      try {
+        return await getAsaasPaymentStatus(
+          currentUser.tenantId,
+          args.paymentId
+        );
+      } catch (error) {
+        console.error(
+          "Unable to check Asaas payment.",
+          error
+        );
+        throw new GraphQLError(
+          "Could not check payment status.",
+          {
+            extensions: {
+              code:
+                "SERVICE_UNAVAILABLE"
+            }
+          }
+        );
+      }
     }
   },
 
@@ -160,6 +252,163 @@ export const authResolver = {
       await sendVerificationEmail(user);
       return true;
     },
+    cancelPremiumSubscription: async (
+      _: unknown, args: { id: string; expectedStatus: string }, context: GraphQLContext
+    ) => {
+      const user = requireAdmin(context);
+      try {
+        return await cancelPremiumSubscription(user.tenantId, args);
+      } catch {
+        throw new GraphQLError("Could not cancel the subscription.", {
+          extensions: { code: "SERVICE_UNAVAILABLE" }
+        });
+      }
+    },
+    createPremiumCheckout: async (
+      _: unknown,
+      args: {
+        billingCycle: string;
+        autoRenew: boolean;
+        acceptedAmount: number;
+      },
+      context: GraphQLContext
+    ) => {
+      const currentUser =
+        requireAdmin(context);
+      if (args.autoRenew !== true || !(args.acceptedAmount > 0)) {
+        throw new GraphQLError("Automatic renewal requires consent.", {
+          extensions: { code: "BAD_USER_INPUT" }
+        });
+      }
+      const billingCycle =
+        args.billingCycle as
+          BillingCycle;
+
+      if (
+        billingCycle !== "MONTHLY" &&
+        billingCycle !== "YEARLY"
+      ) {
+        throw new GraphQLError(
+          "Invalid billing cycle.",
+          {
+            extensions: {
+              code: "BAD_USER_INPUT"
+            }
+          }
+        );
+      }
+
+      const tenant =
+        await prisma.tenant.findUnique({
+          where: {
+            id: currentUser.tenantId
+          }
+        });
+
+      if (!tenant) {
+        throw new GraphQLError(
+          "Workspace not found.",
+          {
+            extensions: {
+              code: "NOT_FOUND"
+            }
+          }
+        );
+      }
+
+      try {
+        return await createAsaasCheckout({
+          tenantId: tenant.id,
+          acceptedAmount: args.acceptedAmount,
+          billingCycle
+        });
+      } catch (error) {
+        console.error(
+          "Unable to create Asaas checkout.",
+          error
+        );
+        throw new GraphQLError(
+          "Could not start the payment checkout.",
+          {
+            extensions: {
+              code:
+                "SERVICE_UNAVAILABLE"
+            }
+          }
+        );
+      }
+    },
+    createPremiumPixPayment: async (
+      _: unknown,
+      args: {
+        billingCycle: string;
+        cpfCnpj: string;
+      },
+      context: GraphQLContext
+    ) => {
+      const currentUser =
+        requireAdmin(context);
+      const billingCycle =
+        args.billingCycle as
+          BillingCycle;
+      const cpfCnpj =
+        args.cpfCnpj.replace(/\D/g, "");
+
+      if (
+        billingCycle !== "MONTHLY" &&
+        billingCycle !== "YEARLY"
+      ) {
+        throw new GraphQLError(
+          "Invalid billing cycle.",
+          {
+            extensions: {
+              code: "BAD_USER_INPUT"
+            }
+          }
+        );
+      }
+
+      if (
+        cpfCnpj.length !== 11 &&
+        cpfCnpj.length !== 14
+      ) {
+        throw new GraphQLError(
+          "Invalid CPF or CNPJ.",
+          {
+            extensions: {
+              code: "BAD_USER_INPUT"
+            }
+          }
+        );
+      }
+
+      try {
+        return await createAsaasPixPayment({
+          tenantId:
+            currentUser.tenantId,
+          customerName:
+            currentUser.name,
+          customerEmail:
+            currentUser.email,
+          cpfCnpj,
+          billingCycle
+        });
+      } catch (error) {
+        console.error(
+          "Unable to create Asaas Pix payment.",
+          error
+        );
+        throw new GraphQLError(
+          "Could not create the Pix payment.",
+          {
+            extensions: {
+              code:
+                "SERVICE_UNAVAILABLE"
+            }
+          }
+        );
+      }
+    },
     acceptInvitation: async (_: unknown, args: { token: string; password: string }) => {
       if (args.password.length < 8) throw new GraphQLError("Password must be at least 8 characters.", { extensions: { code: "BAD_USER_INPUT" } });
       const payload = verifyInvitationToken(args.token);
@@ -221,15 +470,28 @@ export const authResolver = {
         );
       }
 
-      const createdUser = await prisma.user.create({
-        data: {
-          name: args.input.name.trim(),
-          email,
-          role,
-          tenantId: currentUser.tenantId
-        },
-        include: { tenant: true }
-      });
+      const createdUser = await prisma.$transaction(
+        async (tx) => {
+          await lockTenantPlanUsage(
+            tx,
+            currentUser.tenantId
+          );
+          await ensureCanCreateUser(
+            currentUser.tenantId,
+            tx
+          );
+
+          return tx.user.create({
+            data: {
+              name: args.input.name.trim(),
+              email,
+              role,
+              tenantId: currentUser.tenantId
+            },
+            include: { tenant: true }
+          });
+        }
+      );
       try {
         await sendInvitationEmail(createdUser, createdUser.tenant.name);
       } catch (error) {
@@ -359,6 +621,31 @@ export const authResolver = {
         }
       }
       return updatedUser;
+    },
+    deleteUser: async (
+      _: unknown,
+      args: { id: string },
+      context: GraphQLContext
+    ) => {
+      const currentUser = requireUserManager(context);
+      const user = await prisma.user.findFirst({
+        where: {
+          id: Number(args.id),
+          tenantId: currentUser.tenantId
+        }
+      });
+
+      if (!user || user.role === "ADMIN") {
+        throw new GraphQLError("User not found.", {
+          extensions: { code: "NOT_FOUND" }
+        });
+      }
+
+      await prisma.user.delete({
+        where: { id: user.id }
+      });
+
+      return true;
     },
     updateMyPassword: async (
       _: unknown,
