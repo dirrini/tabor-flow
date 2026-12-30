@@ -73,6 +73,7 @@ model BillingCheckout {
   tenantId          Int
   tenant            Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   asaasCheckoutId   String   @unique
+  asaasPaymentId    String?  @unique
   externalReference String   @unique
   billingCycle      String
   amount            Float
@@ -80,10 +81,13 @@ model BillingCheckout {
   status            String   @default("ACTIVE")
   checkoutUrl       String
   entitlementAppliedAt DateTime?
+  previousPremiumExpiresAt DateTime?
+  lastChargebackEventAt DateTime?
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
   @@index([tenantId, status])
+  @@index([tenantId, entitlementAppliedAt])
 }
 
 model BillingWebhookEvent {

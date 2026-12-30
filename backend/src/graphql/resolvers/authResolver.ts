@@ -75,9 +75,12 @@ export const authResolver = {
         tenant.premiumExpiresAt <=
           new Date()
       ) {
-        return prisma.tenant.update({
+        // A payment may have renewed this workspace since the first read.
+        await prisma.tenant.updateMany({
           where: {
-            id: tenant.id
+            id: tenant.id,
+            plan: "PREMIUM",
+            premiumExpiresAt: { lte: new Date() }
           },
           data: {
             plan: "FREE",
@@ -85,6 +88,7 @@ export const authResolver = {
               "EXPIRED"
           }
         });
+        return prisma.tenant.findUnique({ where: { id: tenant.id } });
       }
 
       return tenant;

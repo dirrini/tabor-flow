@@ -6,37 +6,13 @@ import type {
   Request,
   Response
 } from "express";
-import { Prisma } from "@prisma/client";
+import { reconcileCheckout, type CheckoutKey } from "./billingEntitlements";
 
 import { prisma } from "./prisma";
 
 export type BillingCycle =
   | "MONTHLY"
   | "YEARLY";
-
-function extendPremiumPeriod(
-  currentExpiration: Date | null,
-  billingCycle: BillingCycle
-) {
-  const now = new Date();
-  const expiration =
-    currentExpiration &&
-    currentExpiration > now
-      ? new Date(currentExpiration)
-      : now;
-
-  if (billingCycle === "YEARLY") {
-    expiration.setUTCFullYear(
-      expiration.getUTCFullYear() + 1
-    );
-  } else {
-    expiration.setUTCMonth(
-      expiration.getUTCMonth() + 1
-    );
-  }
-
-  return expiration;
-}
 
 type CheckoutResponse = {
   id?: string;
@@ -48,6 +24,9 @@ type PaymentResponse = {
   id?: string;
   status?: string;
   invoiceUrl?: string;
+  checkoutSession?: string | null;
+  externalReference?: string | null;
+  chargeback?: { status?: string } | null;
 };
 
 type PixQrCodeResponse = {
@@ -59,14 +38,12 @@ type PixQrCodeResponse = {
 type AsaasWebhook = {
   id?: string;
   event?: string;
+  dateCreated?: string;
   checkout?: {
     id?: string;
-    status?: string;
+    externalReference?: string;
   };
-  payment?: {
-    id?: string;
-    status?: string;
-  };
+  payment?: PaymentResponse;
 };
 
 function requiredEnvironment(
@@ -148,6 +125,7 @@ async function asaasRequest<T>(
       headers: {
         accept: "application/json",
         access_token: apiKey,
+        "User-Agent": "TaborFlow/1.0",
         ...(init?.body
           ? {
               "Content-Type":
@@ -182,55 +160,6 @@ async function asaasRequest<T>(
   return body;
 }
 
-async function applyCheckoutEntitlement(
-  transaction: Prisma.TransactionClient,
-  checkout: {
-    id: number;
-    tenantId: number;
-    billingCycle: string;
-    entitlementAppliedAt: Date | null;
-  }
-) {
-  if (checkout.entitlementAppliedAt) {
-    return;
-  }
-
-  const tenant =
-    await transaction.tenant.findUnique({
-      where: {
-        id: checkout.tenantId
-      },
-      select: {
-        premiumExpiresAt: true
-      }
-    });
-
-  await transaction.tenant.update({
-    where: {
-      id: checkout.tenantId
-    },
-    data: {
-      plan: "PREMIUM",
-      subscriptionStatus: "ACTIVE",
-      premiumExpiresAt:
-        extendPremiumPeriod(
-          tenant?.premiumExpiresAt ?? null,
-          checkout.billingCycle as
-            BillingCycle
-        )
-    }
-  });
-  await transaction.billingCheckout.update({
-    where: {
-      id: checkout.id
-    },
-    data: {
-      status: "PAID",
-      entitlementAppliedAt: new Date()
-    }
-  });
-}
-
 export async function createAsaasCheckout(input: {
   tenantId: number;
   billingCycle: BillingCycle;
@@ -262,12 +191,6 @@ export async function createAsaasCheckout(input: {
     };
   }
 
-  const apiKey =
-    requiredEnvironment("ASAAS_API_KEY");
-  const apiUrl = (
-    process.env.ASAAS_API_URL?.trim() ||
-    "https://api-sandbox.asaas.com/v3"
-  ).replace(/\/$/, "");
   const appUrl =
     requiredEnvironment("APP_URL")
       .replace(/\/$/, "");
@@ -278,15 +201,10 @@ export async function createAsaasCheckout(input: {
   const callbackBase =
     `${appUrl}/app/workspace`;
 
-  const response = await fetch(
-    `${apiUrl}/checkouts`,
+  const responseBody = await asaasRequest<CheckoutResponse>(
+    "/checkouts",
     {
       method: "POST",
-      headers: {
-        accept: "application/json",
-        access_token: apiKey,
-        "Content-Type": "application/json"
-      },
       body: JSON.stringify({
         billingTypes: [
           "CREDIT_CARD"
@@ -321,31 +239,8 @@ export async function createAsaasCheckout(input: {
     }
   );
 
-  const responseBody =
-    await response.json() as
-      CheckoutResponse & {
-        errors?: Array<{
-          description?: string;
-        }>;
-      };
-
-  if (
-    !response.ok ||
-    !responseBody.id ||
-    !responseBody.link
-  ) {
-    const description =
-      responseBody.errors
-        ?.map((error) =>
-          error.description
-        )
-        .filter(Boolean)
-        .join("; ");
-
-    throw new Error(
-      description ||
-      `Asaas checkout failed with status ${response.status}.`
-    );
+  if (!responseBody.id || !responseBody.link) {
+    throw new Error("Asaas did not return a checkout id and link.");
   }
 
   await prisma.billingCheckout.create({
@@ -464,6 +359,24 @@ export async function createAsaasPixPayment(
     );
   }
 
+  // Keep the payment reconcilable even if the QR request fails.
+  await prisma.billingCheckout.create({
+    data: {
+      tenantId: input.tenantId,
+      asaasCheckoutId: payment.id,
+      asaasPaymentId: payment.id,
+      externalReference,
+      billingCycle:
+        input.billingCycle,
+      amount,
+      paymentMethod: "PIX",
+      status:
+        payment.status || "PENDING",
+      checkoutUrl:
+        payment.invoiceUrl || ""
+    }
+  });
+
   const qrCode =
     await asaasRequest<PixQrCodeResponse>(
       `/payments/${encodeURIComponent(
@@ -479,22 +392,6 @@ export async function createAsaasPixPayment(
       "Asaas did not return Pix QR Code data."
     );
   }
-
-  await prisma.billingCheckout.create({
-    data: {
-      tenantId: input.tenantId,
-      asaasCheckoutId: payment.id,
-      externalReference,
-      billingCycle:
-        input.billingCycle,
-      amount,
-      paymentMethod: "PIX",
-      status:
-        payment.status || "PENDING",
-      checkoutUrl:
-        payment.invoiceUrl || ""
-    }
-  });
 
   return {
     id: payment.id,
@@ -533,51 +430,77 @@ export async function getAsaasPaymentStatus(
         paymentId
       )}`
     );
-  const paid =
-    payment.status === "RECEIVED";
-
-  if (
-    paid &&
-    !checkout.entitlementAppliedAt
-  ) {
-    await prisma.$transaction(
-      async (transaction) => {
-        const current =
-          await transaction
-            .billingCheckout
-            .findUnique({
-              where: {
-                id: checkout.id
-              }
-            });
-
-        if (current) {
-          await applyCheckoutEntitlement(
-            transaction,
-            current
-          );
-        }
-      }
-    );
-  } else if (payment.status) {
-    await prisma.billingCheckout.update({
-      where: {
-        id: checkout.id
-      },
-      data: {
-        status: payment.status
-      }
-    });
+  if (payment.id && payment.id !== paymentId) {
+    throw new Error("Unexpected Asaas payment id.");
   }
-
-  return {
-    id: paymentId,
-    status:
-      paid ? "PAID" : payment.status ||
-        checkout.status,
-    paid
-  };
+  const state = await prisma.$transaction(tx =>
+    reconcileCheckout(tx, checkout, {
+      event: `PAYMENT_${payment.status ?? "PENDING"}`,
+      paymentId,
+      chargebackStatus: payment.chargeback?.status
+    })
+  );
+  return { id: paymentId, ...state };
 }
+
+const checkoutKey = { id: true, tenantId: true } as const;
+
+// Card webhooks use a payment ID distinct from the checkout session ID.
+// Prefer a previously verified association. Never associate Pix by reference.
+async function findPaymentCheckout(payment: PaymentResponse, paymentId: string) {
+  const known = await prisma.billingCheckout.findFirst({
+    where: {
+      OR: [
+        { asaasPaymentId: paymentId },
+        // Also cover Pix created by the old API during a rolling deployment.
+        { paymentMethod: "PIX", asaasCheckoutId: paymentId }
+      ]
+    },
+    select: checkoutKey
+  });
+  if (known) return known;
+
+  const bySession = async (details: PaymentResponse) => {
+    if (!details.checkoutSession && !details.externalReference) return null;
+    return prisma.billingCheckout.findFirst({
+      where: {
+        paymentMethod: "CARD",
+        ...(details.checkoutSession
+          ? { asaasCheckoutId: details.checkoutSession }
+          : { externalReference: details.externalReference! })
+      },
+      select: checkoutKey
+    });
+  };
+
+  const match = await bySession(payment);
+  if (match || payment.checkoutSession) return match;
+
+  // Some webhook versions omit checkoutSession. Resolve it before taking
+  // any database locks. A transient API failure must allow webhook retries.
+  const details = await asaasRequest<PaymentResponse>(
+    `/payments/${encodeURIComponent(paymentId)}`
+  );
+  if (details.id !== paymentId) throw new Error("Unexpected Asaas payment id.");
+  return bySession(details);
+}
+
+function eventDate(value?: string) {
+  if (typeof value !== "string" || !value) return undefined;
+  // Asaas sends local Brasilia times without an offset, in addition to ISO dates.
+  const normalized = /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(\.\d+)?$/.test(value)
+    ? value.replace(" ", "T") + "-03:00"
+    : value;
+  const date = new Date(normalized);
+  return Number.isNaN(date.getTime()) ? undefined : date;
+}
+
+const paymentEvents = new Set([
+  "PAYMENT_RECEIVED", "PAYMENT_CONFIRMED", "PAYMENT_OVERDUE",
+  "PAYMENT_REFUNDED", "PAYMENT_PARTIALLY_REFUNDED",
+  "PAYMENT_CHARGEBACK_REQUESTED", "PAYMENT_CHARGEBACK_DISPUTE",
+  "PAYMENT_AWAITING_CHARGEBACK_REVERSAL"
+]);
 
 export async function handleAsaasWebhook(
   req: Request,
@@ -602,115 +525,65 @@ export async function handleAsaasWebhook(
     return;
   }
 
-  const payload =
-    req.body as AsaasWebhook;
-  const eventId = payload.id;
-  const eventType = payload.event;
-  const resourceId =
-    payload.checkout?.id ||
-    payload.payment?.id;
-
-  if (
-    !eventId ||
-    !eventType ||
-    !resourceId
-  ) {
-    res.status(400).json({
-      error: "invalid_webhook_payload"
-    });
+  const payload = req.body as AsaasWebhook | undefined;
+  const eventId = payload?.id;
+  const eventType = payload?.event;
+  const payment = payload?.payment;
+  const paymentEvent = typeof eventType === "string" && eventType.startsWith("PAYMENT_");
+  const resourceId = paymentEvent ? payment?.id : payload?.checkout?.id;
+  if (typeof eventId !== "string" || !eventId ||
+      typeof eventType !== "string" || !eventType ||
+      typeof resourceId !== "string" || !resourceId) {
+    res.status(400).json({ error: "invalid_webhook_payload" });
     return;
   }
 
   try {
-    await prisma.$transaction(
-      async (transaction) => {
-        await transaction
-          .billingWebhookEvent
-          .create({
-            data: {
-              id: eventId,
-              eventType
-            }
-          });
-
-        const checkout =
-          await transaction
-            .billingCheckout
-            .findUnique({
-              where: {
-                asaasCheckoutId:
-                  resourceId
-              }
-            });
-
-        if (!checkout) return;
-
-        const checkoutStatus =
-          eventType === "CHECKOUT_PAID" ||
-          eventType === "PAYMENT_RECEIVED"
-            ? "PAID"
-            : eventType ===
-                "CHECKOUT_CANCELED"
-              ? "CANCELED"
-              : eventType ===
-                  "CHECKOUT_EXPIRED" ||
-                  eventType ===
-                    "PAYMENT_OVERDUE"
-                ? "EXPIRED"
-                : payload.checkout
-                    ?.status ||
-                  payload.payment
-                    ?.status ||
-                  checkout.status;
-
-        await transaction
-          .billingCheckout.update({
-            where: {
-              id: checkout.id
-            },
-            data: {
-              status: checkoutStatus
-            }
-          });
-
-        if (
-          eventType ===
-            "CHECKOUT_PAID" ||
-          eventType ===
-            "PAYMENT_RECEIVED"
-        ) {
-          await applyCheckoutEntitlement(
-            transaction,
-            checkout
-          );
-        }
-      }
-    );
-  } catch (error) {
-    if (
-      error instanceof
-        Prisma.PrismaClientKnownRequestError &&
-      error.code === "P2002"
-    ) {
-      res.status(200).json({
-        received: true,
-        duplicate: true
-      });
+    const existing = await prisma.billingWebhookEvent.findUnique({ where: { id: eventId } });
+    if (existing) {
+      res.status(200).json({ received: true, duplicate: true });
       return;
     }
 
-    console.error(
-      "Unable to process Asaas webhook.",
-      error
-    );
-    res.status(500).json({
-      error:
-        "webhook_processing_failed"
-    });
-    return;
-  }
+    let key: CheckoutKey | null = null;
+    if (payment && paymentEvents.has(eventType)) {
+      key = await findPaymentCheckout(payment, resourceId);
+    } else if (eventType.startsWith("CHECKOUT_")) {
+      key = await prisma.billingCheckout.findFirst({
+        where: { paymentMethod: "CARD", asaasCheckoutId: resourceId },
+        select: checkoutKey
+      });
+    }
+    if (!key) {
+      // Creation can precede our local INSERT. Ask Asaas to retry a financial
+      // change for this application, but ignore unrelated account activity.
+      const reference = payment?.externalReference ?? payload?.checkout?.externalReference;
+      if (reference?.startsWith("taborflow-") &&
+          (paymentEvents.has(eventType) || eventType === "CHECKOUT_PAID")) {
+        res.status(503).json({ error: "checkout_not_ready" });
+        return;
+      }
+      res.status(200).json({ received: true, ignored: true });
+      return;
+    }
 
-  res.status(200).json({
-    received: true
-  });
+    const duplicate = await prisma.$transaction(async tx => {
+      const inserted = await tx.billingWebhookEvent.createMany({
+        data: [{ id: eventId, eventType }],
+        skipDuplicates: true
+      });
+      if (!inserted.count) return true;
+      await reconcileCheckout(tx, key, {
+        event: eventType,
+        paymentId: paymentEvent ? resourceId : undefined,
+        chargebackStatus: payment?.chargeback?.status,
+        occurredAt: eventDate(payload?.dateCreated)
+      });
+      return false;
+    });
+    res.status(200).json(duplicate ? { received: true, duplicate } : { received: true });
+  } catch (error) {
+    console.error("Unable to process Asaas webhook.", error);
+    res.status(500).json({ error: "webhook_processing_failed" });
+  }
 }

@@ -263,15 +263,50 @@ Reports follow the same plan boundary. Every workspace can generate a live healt
 
 Premium access is sold as one-time monthly or yearly periods. Pix is generated and displayed inside the Premium article, while card payments open the Asaas-hosted Checkout in a monitored tab so card details never pass through TaborFlow. The CPF/CNPJ required to create the first Pix customer is sent to Asaas but is not persisted by TaborFlow; only the technical Asaas customer and payment identifiers are stored for reconciliation. The frontend price variables are display-only; the backend `PREMIUM_*_PRICE` values are authoritative.
 
-Each approved payment extends the current Premium expiration by one month or one year. Payment entitlement is applied idempotently, so polling and webhook delivery cannot extend the same purchase twice.
+Each approved payment extends Premium by one month or one year. Pix polling and webhook processing take the same PostgreSQL transaction lock per workspace before reading a purchase. Duplicate events and simultaneous approvals cannot grant the same purchase twice. The backend sends `User-Agent: TaborFlow/1.0` with each Asaas request.
 
-Configure the Asaas webhook to send Checkout events to:
+Configure the Asaas webhook to send checkout and payment events to the following endpoint.
 
 ```text
 https://YOUR_API_HOST/webhooks/asaas
 ```
 
-Enable `CHECKOUT_CREATED`, `CHECKOUT_PAID`, `CHECKOUT_CANCELED`, `CHECKOUT_EXPIRED`, `PAYMENT_RECEIVED`, `PAYMENT_OVERDUE`, and `PAYMENT_REFUNDED`, and configure the same authentication token stored in `ASAAS_WEBHOOK_TOKEN`. Events are persisted by ID for idempotency. `CHECKOUT_PAID` confirms card Checkout purchases and `PAYMENT_RECEIVED` confirms embedded Pix purchases; callback redirects never activate Premium access.
+Use the same authentication token stored in `ASAAS_WEBHOOK_TOKEN`. Subscribe to all of the following events in each environment.
+
+| Purpose | Asaas events |
+| --- | --- |
+| Card checkout | `CHECKOUT_CREATED`, `CHECKOUT_PAID`, `CHECKOUT_CANCELED`, `CHECKOUT_EXPIRED` |
+| Payment and settlement | `PAYMENT_CONFIRMED`, `PAYMENT_RECEIVED`, `PAYMENT_OVERDUE` |
+| Refunds | `PAYMENT_REFUNDED`, `PAYMENT_PARTIALLY_REFUNDED` |
+| Chargebacks | `PAYMENT_CHARGEBACK_REQUESTED`, `PAYMENT_CHARGEBACK_DISPUTE`, `PAYMENT_AWAITING_CHARGEBACK_REVERSAL` |
+
+`CHECKOUT_PAID` confirms a card purchase. `PAYMENT_RECEIVED` or a verified `RECEIVED` response confirms Pix. Browser redirects never grant access. The backend links card payment IDs to checkout sessions and can retrieve the payment from Asaas if a webhook omits the session.
+
+Full refunds permanently remove the affected period. Partial refunds retain access. An open chargeback suspends the disputed period until the reversal is confirmed or the payment is received again. The backend recalculates access from the original dates of valid purchases, preserving other renewals. Processing these notifications does not initiate refunds or file disputes with Asaas.
+
+### Automated billing tests
+
+Run the tests against a dedicated, disposable PostgreSQL database. The suite requires a loopback host and a database name ending in `_test`. It uses a local Express server and mocks outbound Asaas requests. The following PowerShell example runs from the repository root with Docker and Node.js 22 or 24 installed.
+
+```powershell
+docker run --rm --detach --name taborflow-billing-test --publish 127.0.0.1:55432:5432 --env POSTGRES_PASSWORD=test-only --env POSTGRES_DB=taborflow_test postgres:16-alpine
+Set-Location backend
+npm ci
+npx prisma generate
+$env:TEST_DATABASE_URL = "postgresql://postgres:test-only@127.0.0.1:55432/taborflow_test"
+# Wait until PostgreSQL is ready before running the migrations.
+$previousDatabase = $env:DATABASE_URL
+try {
+  $env:DATABASE_URL = $env:TEST_DATABASE_URL
+  npx prisma migrate deploy
+  if ($LASTEXITCODE -eq 0) { npm test }
+} finally {
+  $env:DATABASE_URL = $previousDatabase
+  docker stop taborflow-billing-test
+}
+```
+
+The develop workflow runs migrations and tests on PostgreSQL 16. Before enabling production billing, verify card checkout, Pix and event delivery in the [Asaas Sandbox](https://docs.asaas.com/docs/testando-em-sandbox).
 
 ## Author
 
