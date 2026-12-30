@@ -22,10 +22,12 @@ import {
 } from "../../lib/emailVerification";
 import {
   createAsaasCheckout,
+  cancelPremiumSubscription,
   createAsaasPixPayment,
   getAsaasPaymentStatus,
   type BillingCycle
 } from "../../lib/asaas";
+import { currentSubscription } from "../../lib/asaasSubscriptions";
 import {
   ensureCanCreateUser,
   getWorkspacePlanUsage,
@@ -46,6 +48,7 @@ const manageableRoles = [
 
 export const authResolver = {
   Tenant: {
+    premiumSubscription: (tenant: { id: number }) => currentSubscription(tenant.id),
     usage: (tenant: { id: number }) =>
       getWorkspacePlanUsage(tenant.id),
     premiumExpiresAt: (
@@ -249,15 +252,34 @@ export const authResolver = {
       await sendVerificationEmail(user);
       return true;
     },
+    cancelPremiumSubscription: async (
+      _: unknown, args: { id: string; expectedStatus: string }, context: GraphQLContext
+    ) => {
+      const user = requireAdmin(context);
+      try {
+        return await cancelPremiumSubscription(user.tenantId, args);
+      } catch {
+        throw new GraphQLError("Could not cancel the subscription.", {
+          extensions: { code: "SERVICE_UNAVAILABLE" }
+        });
+      }
+    },
     createPremiumCheckout: async (
       _: unknown,
       args: {
         billingCycle: string;
+        autoRenew: boolean;
+        acceptedAmount: number;
       },
       context: GraphQLContext
     ) => {
       const currentUser =
         requireAdmin(context);
+      if (args.autoRenew !== true || !(args.acceptedAmount > 0)) {
+        throw new GraphQLError("Automatic renewal requires consent.", {
+          extensions: { code: "BAD_USER_INPUT" }
+        });
+      }
       const billingCycle =
         args.billingCycle as
           BillingCycle;
@@ -297,6 +319,7 @@ export const authResolver = {
       try {
         return await createAsaasCheckout({
           tenantId: tenant.id,
+          acceptedAmount: args.acceptedAmount,
           billingCycle
         });
       } catch (error) {

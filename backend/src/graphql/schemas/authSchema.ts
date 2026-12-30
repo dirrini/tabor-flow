@@ -15,8 +15,16 @@ export const authSchema = `#graphql
     slug: String!
     plan: String!
     subscriptionStatus: String!
+    premiumSubscription: PremiumSubscription
     premiumExpiresAt: String
     usage: WorkspacePlanUsage!
+  }
+
+  type PremiumSubscription {
+    id: ID!
+    status: String!
+    billingCycle: String!
+    amount: Float!
   }
 
   type WorkspacePlanUsage {
@@ -87,7 +95,8 @@ export const authSchema = `#graphql
     verifyEmail(token: String!): Boolean!
     resendVerificationEmail: Boolean!
     acceptInvitation(token: String!, password: String!): AuthPayload!
-    createPremiumCheckout(billingCycle: String!): CheckoutSession!
+    createPremiumCheckout(billingCycle: String!, autoRenew: Boolean!, acceptedAmount: Float!): CheckoutSession!
+    cancelPremiumSubscription(id: ID!, expectedStatus: String!): Boolean!
     createPremiumPixPayment(
       billingCycle: String!
       cpfCnpj: String!

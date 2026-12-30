@@ -66,6 +66,25 @@ model Tenant {
   users     User[]
   projects  Project[]
   billingCheckouts BillingCheckout[]
+  billingSubscriptions BillingSubscription[]
+}
+
+model BillingSubscription {
+  id                  Int      @id @default(autoincrement())
+  tenantId            Int
+  tenant              Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  asaasCheckoutId     String   @unique
+  asaasSubscriptionId String?  @unique
+  externalReference   String   @unique
+  checkoutUrl         String
+  billingCycle        String
+  amount              Float
+  status              String   @default("PENDING")
+  createdAt           DateTime @default(now())
+  canceledAt          DateTime?
+  payments            BillingCheckout[]
+
+  @@index([tenantId, status])
 }
 
 model BillingCheckout {
@@ -78,6 +97,8 @@ model BillingCheckout {
   billingCycle      String
   amount            Float
   paymentMethod     String   @default("CARD")
+  subscriptionId    Int?
+  subscription      BillingSubscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
   status            String   @default("ACTIVE")
   checkoutUrl       String
   entitlementAppliedAt DateTime?

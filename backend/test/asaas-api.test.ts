@@ -9,6 +9,7 @@ import {
   getAsaasPaymentStatus
 } from "../src/lib/asaas";
 import { prisma } from "../src/lib/prisma";
+import { currentSubscription } from "../src/lib/asaasSubscriptions";
 
 const apiUrl = "https://asaas.test/v3";
 const appUrl = "https://taborflow.test";
@@ -71,14 +72,18 @@ test("card checkout uses the annual price and reuses the active session", async 
     { method: "POST", path: "/checkouts", reply: { id, link, status: "ACTIVE" } }
   ]);
 
-  const input = { tenantId, billingCycle: "YEARLY" } as const;
-  const session = await createAsaasCheckout(input);
+  const input = { tenantId, billingCycle: "YEARLY", acceptedAmount: 299 } as const;
+  await assert.rejects(createAsaasCheckout({ ...input, acceptedAmount: 298 }), /price/);
+  const [session, concurrent] = await Promise.all([createAsaasCheckout(input), createAsaasCheckout(input)]);
+  assert.deepEqual(session, concurrent);
+  await assert.rejects(createAsaasCheckout({ ...input, acceptedAmount: 298 }), /price/);
   assert.deepEqual(session, { id, url: link });
   assert.deepEqual(await createAsaasCheckout(input), session);
 
   const body = await requests[0].json();
   assert.deepEqual(body.billingTypes, ["CREDIT_CARD"]);
-  assert.deepEqual(body.chargeTypes, ["DETACHED"]);
+  assert.deepEqual(body.chargeTypes, ["RECURRENT"]);
+  assert.equal(body.subscription.cycle, "YEARLY");
   assert.equal(body.items.length, 1);
   assert.equal(body.items[0].quantity, 1);
   assert.equal(body.items[0].value, 299);
@@ -87,15 +92,36 @@ test("card checkout uses the annual price and reuses the active session", async 
     cancelUrl: `${appUrl}/app/workspace?checkout=cancel`,
     expiredUrl: `${appUrl}/app/workspace?checkout=expired`
   });
-  const checkout = await prisma.billingCheckout.findUniqueOrThrow({
+  const checkout = await prisma.billingSubscription.findUniqueOrThrow({
     where: { asaasCheckoutId: id }
   });
   assert.equal(checkout.tenantId, tenantId);
-  assert.equal(checkout.paymentMethod, "CARD");
+  assert.equal(checkout.status, "PENDING");
   assert.equal(checkout.billingCycle, "YEARLY");
   assert.equal(checkout.amount, 299);
   assert.equal(checkout.externalReference, body.externalReference);
-  assert.equal(checkout.entitlementAppliedAt, null);
+  assert.equal(checkout.asaasSubscriptionId, null);
+});
+
+test("old pending sessions expire only after checking for a completed checkout in Asaas", async t => {
+  const tenantId = await createTenant(t);
+  const data = {
+    tenantId, billingCycle: "MONTHLY", amount: 29.9,
+    createdAt: new Date(Date.now() - 7200000), checkoutUrl: "https://checkout.test/"
+  };
+  const first = randomUUID(), second = randomUUID(), sub = "sub_" + randomUUID();
+  const requests = mockAsaas(t, [
+    { method: "GET", path: "/payments?checkoutSession=" + first, reply: { data: null, totalCount: 0 } },
+    { method: "GET", path: "/payments?checkoutSession=" + second,
+      reply: { data: [{ checkoutSession: second, subscription: sub }], totalCount: 1 } }
+  ]);
+  await prisma.billingSubscription.create({ data: { ...data, asaasCheckoutId: first, externalReference: first } });
+  assert.equal(await currentSubscription(tenantId), null);
+  await prisma.billingSubscription.create({ data: { ...data, asaasCheckoutId: second, externalReference: second } });
+  const current = await currentSubscription(tenantId);
+  assert.equal(current?.asaasSubscriptionId, sub);
+  assert.equal(current?.status, "ACTIVE");
+  assert.equal(requests.length, 2);
 });
 
 const customer = {
@@ -192,7 +218,7 @@ test("card checkout rejects a response without a payment link", async (t) => {
   mockAsaas(t, [
     { method: "POST", path: "/checkouts", reply: { id: `chk_${randomUUID()}` } }
   ]);
-  await assert.rejects(createAsaasCheckout({ tenantId, billingCycle: "MONTHLY" }), /checkout/i);
+  await assert.rejects(createAsaasCheckout({ tenantId, billingCycle: "MONTHLY", acceptedAmount: 29.9 }), /checkout/i);
   assert.equal(await prisma.billingCheckout.count({ where: { tenantId } }), 0);
 });
 

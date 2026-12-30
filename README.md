@@ -261,11 +261,13 @@ Reports follow the same plan boundary. Every workspace can generate a live healt
 
 ## Asaas billing
 
-Premium access is sold as one-time monthly or yearly periods. Pix is generated and displayed inside the Premium article, while card payments open the Asaas-hosted Checkout in a monitored tab so card details never pass through TaborFlow. The CPF/CNPJ required to create the first Pix customer is sent to Asaas but is not persisted by TaborFlow; only the technical Asaas customer and payment identifiers are stored for reconciliation. The frontend price variables are display-only; the backend `PREMIUM_*_PRICE` values are authoritative.
+New Premium card checkouts use [Asaas recurring checkout](https://docs.asaas.com/docs/checkout-com-assinatura-recorrente) with a monthly or yearly cycle. An admin accepts the price and automatic renewal in Workspace and enters card details on the hosted checkout. Asaas schedules future charges. Existing one-time purchases keep their original terms. Pix QR payments remain single purchases without automatic debits. The first Pix payment sends the CPF/CNPJ to Asaas without storing it in TaborFlow. Keep the frontend price settings aligned with the authoritative backend `PREMIUM_*_PRICE` values.
+
+One workspace can have one open checkout or active subscription. Admins can resume a pending checkout, cancel it, or stop renewal with `cancelPremiumSubscription`. Removing an active subscription in Asaas stops further billing and removes outstanding unpaid charges. It never requests a refund. The workspace keeps its paid access until `premiumExpiresAt`. An admin can subscribe again once that period ends. The nullable `Tenant.premiumSubscription` tracks ongoing renewal independently of `subscriptionStatus`, which describes access.
 
 Each approved payment extends Premium by one month or one year. Pix polling and webhook processing take the same PostgreSQL transaction lock per workspace before reading a purchase. Duplicate events and simultaneous approvals cannot grant the same purchase twice. The backend sends `User-Agent: TaborFlow/1.0` with each Asaas request.
 
-Configure the Asaas webhook to send checkout and payment events to the following endpoint.
+Apply the database migrations, regenerate Prisma, enable subscription read and removal on the Asaas key, and deploy the API before the frontend. Older clients must reload to send the required `autoRenew: true` and `acceptedAmount` confirmation. Cancellation verifies the subscription ID and expected status to protect against stale tabs. Configure the Asaas webhook for the following endpoint.
 
 ```text
 https://YOUR_API_HOST/webhooks/asaas
@@ -276,11 +278,12 @@ Use the same authentication token stored in `ASAAS_WEBHOOK_TOKEN`. Subscribe to 
 | Purpose | Asaas events |
 | --- | --- |
 | Card checkout | `CHECKOUT_CREATED`, `CHECKOUT_PAID`, `CHECKOUT_CANCELED`, `CHECKOUT_EXPIRED` |
-| Payment and settlement | `PAYMENT_CONFIRMED`, `PAYMENT_RECEIVED`, `PAYMENT_OVERDUE` |
+| Subscriptions | `SUBSCRIPTION_CREATED`, `SUBSCRIPTION_UPDATED`, `SUBSCRIPTION_INACTIVATED`, `SUBSCRIPTION_DELETED` |
+| Payment and settlement | `PAYMENT_CREATED`, `PAYMENT_CONFIRMED`, `PAYMENT_RECEIVED`, `PAYMENT_OVERDUE` |
 | Refunds | `PAYMENT_REFUNDED`, `PAYMENT_PARTIALLY_REFUNDED` |
 | Chargebacks | `PAYMENT_CHARGEBACK_REQUESTED`, `PAYMENT_CHARGEBACK_DISPUTE`, `PAYMENT_AWAITING_CHARGEBACK_REVERSAL` |
 
-`CHECKOUT_PAID` confirms a card purchase. `PAYMENT_RECEIVED` or a verified `RECEIVED` response confirms Pix. Browser redirects never grant access. The backend links card payment IDs to checkout sessions and can retrieve the payment from Asaas if a webhook omits the session.
+For subscriptions, each distinct payment ID grants one period on `PAYMENT_CONFIRMED` or `PAYMENT_RECEIVED`. Checkout completion, subscription creation, future invoices and browser redirects do not grant access. The backend links recurring payments by subscription ID and can look up the original checkout session through Asaas. Legacy single card purchases still use `CHECKOUT_PAID`. Pix uses `PAYMENT_RECEIVED` or a verified `RECEIVED` response.
 
 Full refunds permanently remove the affected period. Partial refunds retain access. An open chargeback suspends the disputed period until the reversal is confirmed or the payment is received again. The backend recalculates access from the original dates of valid purchases, preserving other renewals. Processing these notifications does not initiate refunds or file disputes with Asaas.
 

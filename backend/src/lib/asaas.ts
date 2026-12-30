@@ -8,22 +8,22 @@ import type {
 } from "express";
 import { reconcileCheckout, type CheckoutKey } from "./billingEntitlements";
 
+import { asaasRequest, priceForCycle } from "./asaasClient";
+import { currentSubscription, locateSubscription, reconcileSubscription, type SubscriptionDetails } from "./asaasSubscriptions";
+export { createAsaasCheckout, cancelPremiumSubscription } from "./asaasSubscriptions";
 import { prisma } from "./prisma";
 
 export type BillingCycle =
   | "MONTHLY"
   | "YEARLY";
 
-type CheckoutResponse = {
-  id?: string;
-  link?: string;
-  status?: string;
-};
-
 type PaymentResponse = {
   id?: string;
   status?: string;
   invoiceUrl?: string;
+  subscription?: string | null;
+  value?: number;
+  billingType?: string;
   checkoutSession?: string | null;
   externalReference?: string | null;
   chargeback?: { status?: string } | null;
@@ -44,41 +44,8 @@ type AsaasWebhook = {
     externalReference?: string;
   };
   payment?: PaymentResponse;
+  subscription?: SubscriptionDetails;
 };
-
-function requiredEnvironment(
-  name: string
-) {
-  const value = process.env[name]?.trim();
-
-  if (!value) {
-    throw new Error(
-      `${name} is required for Asaas billing.`
-    );
-  }
-
-  return value;
-}
-
-function priceForCycle(
-  billingCycle: BillingCycle
-) {
-  const variable =
-    billingCycle === "MONTHLY"
-      ? "PREMIUM_MONTHLY_PRICE"
-      : "PREMIUM_ANNUAL_PRICE";
-  const value = Number(
-    requiredEnvironment(variable)
-  );
-
-  if (!Number.isFinite(value) || value <= 0) {
-    throw new Error(
-      `${variable} must be a positive number.`
-    );
-  }
-
-  return value;
-}
 
 function safeTokenMatches(
   received: string | undefined,
@@ -101,172 +68,6 @@ function safeTokenMatches(
   );
 }
 
-function asaasConfiguration() {
-  return {
-    apiKey:
-      requiredEnvironment("ASAAS_API_KEY"),
-    apiUrl: (
-      process.env.ASAAS_API_URL?.trim() ||
-      "https://api-sandbox.asaas.com/v3"
-    ).replace(/\/$/, "")
-  };
-}
-
-async function asaasRequest<T>(
-  path: string,
-  init?: RequestInit
-) {
-  const { apiKey, apiUrl } =
-    asaasConfiguration();
-  const response = await fetch(
-    `${apiUrl}${path}`,
-    {
-      ...init,
-      headers: {
-        accept: "application/json",
-        access_token: apiKey,
-        "User-Agent": "TaborFlow/1.0",
-        ...(init?.body
-          ? {
-              "Content-Type":
-                "application/json"
-            }
-          : {}),
-        ...init?.headers
-      }
-    }
-  );
-  const body = await response.json() as
-    T & {
-      errors?: Array<{
-        description?: string;
-      }>;
-    };
-
-  if (!response.ok) {
-    const description = body.errors
-      ?.map((error) =>
-        error.description
-      )
-      .filter(Boolean)
-      .join("; ");
-
-    throw new Error(
-      description ||
-      `Asaas request failed with status ${response.status}.`
-    );
-  }
-
-  return body;
-}
-
-export async function createAsaasCheckout(input: {
-  tenantId: number;
-  billingCycle: BillingCycle;
-}) {
-  const recentCheckout =
-    await prisma.billingCheckout.findFirst({
-      where: {
-        tenantId: input.tenantId,
-        billingCycle:
-          input.billingCycle,
-        paymentMethod: "CARD",
-        status: "ACTIVE",
-        createdAt: {
-          gte: new Date(
-            Date.now() -
-              55 * 60 * 1000
-          )
-        }
-      },
-      orderBy: {
-        createdAt: "desc"
-      }
-    });
-
-  if (recentCheckout) {
-    return {
-      id: recentCheckout.asaasCheckoutId,
-      url: recentCheckout.checkoutUrl
-    };
-  }
-
-  const appUrl =
-    requiredEnvironment("APP_URL")
-      .replace(/\/$/, "");
-  const amount =
-    priceForCycle(input.billingCycle);
-  const externalReference =
-    `taborflow-${input.tenantId}-${randomUUID()}`;
-  const callbackBase =
-    `${appUrl}/app/workspace`;
-
-  const responseBody = await asaasRequest<CheckoutResponse>(
-    "/checkouts",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        billingTypes: [
-          "CREDIT_CARD"
-        ],
-        chargeTypes: [
-          "DETACHED"
-        ],
-        minutesToExpire: 60,
-        externalReference,
-        callback: {
-          successUrl:
-            `${callbackBase}?checkout=success`,
-          cancelUrl:
-            `${callbackBase}?checkout=cancel`,
-          expiredUrl:
-            `${callbackBase}?checkout=expired`
-        },
-        items: [
-          {
-            externalReference:
-              `premium-${input.billingCycle.toLowerCase()}`,
-            name: "TaborFlow Premium",
-            description:
-              input.billingCycle === "MONTHLY"
-                ? "Assinatura mensal do TaborFlow Premium"
-                : "Assinatura anual do TaborFlow Premium",
-            quantity: 1,
-            value: amount
-          }
-        ]
-      })
-    }
-  );
-
-  if (!responseBody.id || !responseBody.link) {
-    throw new Error("Asaas did not return a checkout id and link.");
-  }
-
-  await prisma.billingCheckout.create({
-    data: {
-      tenantId: input.tenantId,
-      asaasCheckoutId:
-        responseBody.id,
-      externalReference,
-      billingCycle:
-        input.billingCycle,
-      amount,
-      paymentMethod: "CARD",
-      status:
-        responseBody.status ||
-        "ACTIVE",
-      checkoutUrl:
-        responseBody.link
-    }
-  });
-
-  return {
-    id: responseBody.id,
-    url: responseBody.link
-  };
-}
-
 export async function createAsaasPixPayment(
   input: {
     tenantId: number;
@@ -276,6 +77,7 @@ export async function createAsaasPixPayment(
     billingCycle: BillingCycle;
   }
 ) {
+  if (await currentSubscription(input.tenantId)) throw new Error("A subscription already exists.");
   const tenant =
     await prisma.tenant.findUnique({
       where: {
@@ -496,10 +298,15 @@ function eventDate(value?: string) {
 }
 
 const paymentEvents = new Set([
+  "PAYMENT_CREATED",
   "PAYMENT_RECEIVED", "PAYMENT_CONFIRMED", "PAYMENT_OVERDUE",
   "PAYMENT_REFUNDED", "PAYMENT_PARTIALLY_REFUNDED",
   "PAYMENT_CHARGEBACK_REQUESTED", "PAYMENT_CHARGEBACK_DISPUTE",
   "PAYMENT_AWAITING_CHARGEBACK_REVERSAL"
+]);
+
+const subscriptionEvents = new Set([
+  "SUBSCRIPTION_CREATED", "SUBSCRIPTION_UPDATED", "SUBSCRIPTION_INACTIVATED", "SUBSCRIPTION_DELETED"
 ]);
 
 export async function handleAsaasWebhook(
@@ -530,7 +337,8 @@ export async function handleAsaasWebhook(
   const eventType = payload?.event;
   const payment = payload?.payment;
   const paymentEvent = typeof eventType === "string" && eventType.startsWith("PAYMENT_");
-  const resourceId = paymentEvent ? payment?.id : payload?.checkout?.id;
+  const subscriptionEvent = typeof eventType === "string" && subscriptionEvents.has(eventType);
+  const resourceId = paymentEvent ? payment?.id : subscriptionEvent ? payload?.subscription?.id : payload?.checkout?.id;
   if (typeof eventId !== "string" || !eventId ||
       typeof eventType !== "string" || !eventType ||
       typeof resourceId !== "string" || !resourceId) {
@@ -545,21 +353,29 @@ export async function handleAsaasWebhook(
       return;
     }
 
+    const details: SubscriptionDetails = subscriptionEvent ? payload!.subscription! :
+      paymentEvent ? {
+        id: payment?.subscription ?? undefined,
+        checkoutSession: payment?.checkoutSession, externalReference: payment?.externalReference,
+        billingType: payment?.billingType, value: payment?.value
+      } : { checkoutSession: payload?.checkout?.id };
+    const recurring = subscriptionEvent || eventType.startsWith("CHECKOUT_") || paymentEvents.has(eventType)
+      ? await locateSubscription(details) : null;
     let key: CheckoutKey | null = null;
-    if (payment && paymentEvents.has(eventType)) {
+    if (!recurring && payment && paymentEvents.has(eventType) && !payment.subscription && eventType !== "PAYMENT_CREATED") {
       key = await findPaymentCheckout(payment, resourceId);
-    } else if (eventType.startsWith("CHECKOUT_")) {
+    } else if (!recurring && eventType.startsWith("CHECKOUT_")) {
       key = await prisma.billingCheckout.findFirst({
         where: { paymentMethod: "CARD", asaasCheckoutId: resourceId },
         select: checkoutKey
       });
     }
-    if (!key) {
+    if (!key && !recurring) {
       // Creation can precede our local INSERT. Ask Asaas to retry a financial
       // change for this application, but ignore unrelated account activity.
-      const reference = payment?.externalReference ?? payload?.checkout?.externalReference;
+      const reference = payment?.externalReference ?? payload?.checkout?.externalReference ?? payload?.subscription?.externalReference;
       if (reference?.startsWith("taborflow-") &&
-          (paymentEvents.has(eventType) || eventType === "CHECKOUT_PAID")) {
+          ((paymentEvents.has(eventType) && eventType !== "PAYMENT_CREATED") || subscriptionEvent || eventType === "CHECKOUT_PAID")) {
         res.status(503).json({ error: "checkout_not_ready" });
         return;
       }
@@ -573,12 +389,14 @@ export async function handleAsaasWebhook(
         skipDuplicates: true
       });
       if (!inserted.count) return true;
-      await reconcileCheckout(tx, key, {
+      const update = {
         event: eventType,
         paymentId: paymentEvent ? resourceId : undefined,
         chargebackStatus: payment?.chargeback?.status,
         occurredAt: eventDate(payload?.dateCreated)
-      });
+      };
+      if (recurring) await reconcileSubscription(tx, recurring, details, update);
+      else if (key) await reconcileCheckout(tx, key, update);
       return false;
     });
     res.status(200).json(duplicate ? { received: true, duplicate } : { received: true });

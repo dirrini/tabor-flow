@@ -32,6 +32,21 @@ function grantsAccess(checkout: Pick<BillingCheckout, "status" | "entitlementApp
     checkout.status !== "REFUNDED" && !holds.has(checkout.status);
 }
 
+const brasiliaOffset = 3 * 60 * 60 * 1000;
+const billingDay = (at: Date) => Math.floor((+at - brasiliaOffset) / 86_400_000);
+
+// Asaas schedules by Brazilian calendar date. Jan 30 -> Feb 28 -> Mar 30.
+// Preserve the purchase time and clamp short months without losing the anchor.
+export function nextSubscriptionExpiry(start: Date, cycle: string, anchor: Date) {
+  const local = new Date(start.getTime() - brasiliaOffset);
+  const targetDay = new Date(anchor.getTime() - brasiliaOffset).getUTCDate();
+  local.setUTCMonth(local.getUTCMonth() + (cycle === "YEARLY" ? 12 : 1), 1);
+  const end = new Date(local);
+  end.setUTCMonth(end.getUTCMonth() + 1, 0);
+  local.setUTCDate(Math.min(targetDay, end.getUTCDate()));
+  return new Date(local.getTime() + brasiliaOffset);
+}
+
 // Replay purchases at their original grant times. Removing an older purchase
 // must not remove a later renewal or restart its validity on the refund date.
 async function recalculatePremium(tx: Transaction, tenantId: number) {
@@ -40,16 +55,22 @@ async function recalculatePremium(tx: Transaction, tenantId: number) {
     orderBy: [{ entitlementAppliedAt: "asc" }, { id: "asc" }],
     select: {
       entitlementAppliedAt: true, previousPremiumExpiresAt: true,
-      billingCycle: true, status: true
+      billingCycle: true, status: true, subscriptionId: true
     }
   });
 
   let expiration = purchases[0]?.previousPremiumExpiresAt ?? null;
+  const anchors = new Map<number, Date>();
   for (const purchase of purchases) {
     const applied = purchase.entitlementAppliedAt;
     if (!applied || !grantsAccess(purchase)) continue;
+    const afterGap = !expiration || billingDay(applied) > billingDay(expiration);
     expiration = new Date(Math.max(applied.getTime(), expiration?.getTime() ?? 0));
-    if (purchase.billingCycle === "YEARLY") {
+    if (purchase.subscriptionId) {
+      const anchor = afterGap ? expiration : anchors.get(purchase.subscriptionId) ?? expiration;
+      anchors.set(purchase.subscriptionId, anchor);
+      expiration = nextSubscriptionExpiry(expiration, purchase.billingCycle, anchor);
+    } else if (purchase.billingCycle === "YEARLY") {
       expiration.setUTCFullYear(expiration.getUTCFullYear() + 1);
     } else {
       expiration.setUTCMonth(expiration.getUTCMonth() + 1);
@@ -103,6 +124,7 @@ function nextStatus(row: BillingCheckout, update: BillingUpdate) {
 }
 
 function isApproval(row: BillingCheckout, event: string) {
+  if (row.subscriptionId) return isSettlement(event);
   return row.paymentMethod === "PIX"
     ? event === "PAYMENT_RECEIVED"
     : event === "CHECKOUT_PAID";

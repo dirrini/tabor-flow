@@ -71,12 +71,37 @@ export const ME_QUERY = gql`
   }
 `;
 
+export const WORKSPACE_BILLING_QUERY = gql`
+  query WorkspaceBilling {
+    me {
+      id
+      role
+      tenant {
+        id
+        name
+        slug
+        plan
+        subscriptionStatus
+        premiumExpiresAt
+        premiumSubscription { id status billingCycle amount }
+        usage { users userLimit activeProjects activeProjectLimit consolidatedTimeline }
+      }
+    }
+  }
+`;
+
 export const CREATE_PREMIUM_CHECKOUT_MUTATION = gql`
-  mutation CreatePremiumCheckout($billingCycle: String!) {
-    createPremiumCheckout(billingCycle: $billingCycle) {
+  mutation CreatePremiumCheckout($billingCycle: String!, $amount: Float!) {
+    createPremiumCheckout(billingCycle: $billingCycle, autoRenew: true, acceptedAmount: $amount) {
       id
       url
     }
+  }
+`;
+
+export const CANCEL_PREMIUM_SUBSCRIPTION_MUTATION = gql`
+  mutation CancelPremiumSubscription($id: ID!, $status: String!) {
+    cancelPremiumSubscription(id: $id, expectedStatus: $status)
   }
 `;
 
