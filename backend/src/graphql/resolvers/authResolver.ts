@@ -28,6 +28,7 @@ import {
   type BillingCycle
 } from "../../lib/asaas";
 import { currentSubscription } from "../../lib/asaasSubscriptions";
+import { premiumPrice, PriceChangedError } from "../../lib/asaasClient";
 import {
   ensureCanCreateUser,
   getWorkspacePlanUsage,
@@ -99,6 +100,10 @@ export const authResolver = {
     emailVerified: (user: { emailVerifiedAt: Date | null }) => Boolean(user.emailVerifiedAt)
   },
   Query: {
+    premiumPrices: () => ({
+      monthly: premiumPrice("MONTHLY"),
+      annual: premiumPrice("YEARLY")
+    }),
     me: (
       _: unknown,
       __: unknown,
@@ -323,6 +328,9 @@ export const authResolver = {
           billingCycle
         });
       } catch (error) {
+        if (error instanceof PriceChangedError) {
+          throw new GraphQLError(error.message, { extensions: { code: "PRICE_CHANGED" } });
+        }
         console.error(
           "Unable to create Asaas checkout.",
           error
@@ -343,6 +351,7 @@ export const authResolver = {
       args: {
         billingCycle: string;
         cpfCnpj: string;
+        acceptedAmount: number;
       },
       context: GraphQLContext
     ) => {
@@ -390,10 +399,14 @@ export const authResolver = {
             currentUser.name,
           customerEmail:
             currentUser.email,
+          acceptedAmount: args.acceptedAmount,
           cpfCnpj,
           billingCycle
         });
       } catch (error) {
+        if (error instanceof PriceChangedError) {
+          throw new GraphQLError(error.message, { extensions: { code: "PRICE_CHANGED" } });
+        }
         console.error(
           "Unable to create Asaas Pix payment.",
           error

@@ -177,8 +177,8 @@ Production builds can be validated with `npm run build` inside both `frontend` a
 | `ASAAS_API_KEY` | Asaas API key; use a Sandbox key outside production |
 | `ASAAS_API_URL` | Asaas API base URL; Sandbox uses `https://api-sandbox.asaas.com/v3` |
 | `ASAAS_WEBHOOK_TOKEN` | Long random token validated from the `asaas-access-token` webhook header |
-| `PREMIUM_MONTHLY_PRICE` | Authoritative monthly checkout price in BRL |
-| `PREMIUM_ANNUAL_PRICE` | Authoritative annual checkout price in BRL |
+| `PREMIUM_MONTHLY_PRICE` | Monthly Premium price in BRL, defaults to `5.99` when unset |
+| `PREMIUM_ANNUAL_PRICE` | Annual Premium price in BRL, defaults to `59.90` when unset |
 | `SEED_INTEGRATION_CLIENT_ID` | Optional external integration client identifier |
 | `SEED_INTEGRATION_CLIENT_SECRET` | Optional external integration secret |
 | `SEED_INTEGRATION_SCOPES` | Optional integration scopes |
@@ -189,8 +189,6 @@ Production builds can be validated with `npm run build` inside both `frontend` a
 | --- | --- |
 | `VITE_API_URL` | Complete GraphQL endpoint exposed to the browser |
 | `VITE_GOOGLE_CLIENT_ID` | OAuth Web Client ID used by Google Identity Services |
-| `VITE_PREMIUM_MONTHLY_PRICE` | Premium monthly price in BRL; leave empty while pricing is being defined |
-| `VITE_PREMIUM_ANNUAL_PRICE` | Premium annual price in BRL; leave empty while pricing is being defined |
 
 The frontend and backend must use the same Google OAuth Web Client ID. Add both local and production frontend origins to **Google Auth Platform > Clients > Authorized JavaScript origins**.
 
@@ -261,7 +259,17 @@ Reports follow the same plan boundary. Every workspace can generate a live healt
 
 ## Asaas billing
 
-New Premium card checkouts use [Asaas recurring checkout](https://docs.asaas.com/docs/checkout-com-assinatura-recorrente) with a monthly or yearly cycle. An admin accepts the price and automatic renewal in Workspace and enters card details on the hosted checkout. Asaas schedules future charges. Existing one-time purchases keep their original terms. Pix QR payments remain single purchases without automatic debits. The first Pix payment sends the CPF/CNPJ to Asaas without storing it in TaborFlow. Keep the frontend price settings aligned with the authoritative backend `PREMIUM_*_PRICE` values.
+New Premium card checkouts use [Asaas recurring checkout](https://docs.asaas.com/docs/checkout-com-assinatura-recorrente) with a monthly or yearly cycle. An admin accepts the price and automatic renewal in Workspace and enters card details on the hosted checkout. Asaas schedules future charges. Existing one-time purchases keep their original terms. Pix QR payments remain single purchases without automatic debits. The first Pix payment sends the CPF/CNPJ to Asaas without storing it in TaborFlow.
+
+### Premium prices
+
+The landing page and Workspace read the public GraphQL query `{ premiumPrices { monthly annual } }` from the same API that creates payments. Only the backend needs price settings. An explicitly blank or invalid override disables new purchases for that cycle. Pending checkouts and existing subscriptions keep the agreed amount.
+
+1. Before releasing this change, update the two price overrides on Cloud Run service `taborflow-api` to `PREMIUM_MONTHLY_PRICE=5.99` and `PREMIUM_ANNUAL_PRICE=59.90`. The deployment workflow preserves existing environment variables, including old prices.
+2. Push `develop`, wait for Develop CI, then merge its pull request into `main`. Wait for both Deploy Production and Cloudflare Pages. The frontend no longer reads `VITE_PREMIUM_*`.
+3. Verify the query returns `monthly: 5.99` and `annual: 59.9`. Reload the workspace after both deployments and check the prices in both billing cycles. The Pix and card mutations require `acceptedAmount` and reject stale quotes with `PRICE_CHANGED` before creating a payment. Refresh the price and confirm the new amount before trying again.
+
+### Subscriptions and webhooks
 
 One workspace can have one open checkout or active subscription. Admins can resume a pending checkout, cancel it, or stop renewal with `cancelPremiumSubscription`. Removing an active subscription in Asaas stops further billing and removes outstanding unpaid charges. It never requests a refund. The workspace keeps its paid access until `premiumExpiresAt`. An admin can subscribe again once that period ends. The nullable `Tenant.premiumSubscription` tracks ongoing renewal independently of `subscriptionStatus`, which describes access.
 

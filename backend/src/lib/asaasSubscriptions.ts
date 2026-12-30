@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { BillingSubscription, Prisma } from "@prisma/client";
-import { asaasRequest, priceForCycle, requiredEnvironment } from "./asaasClient";
+import { asaasRequest, priceForCycle, PriceChangedError, requiredEnvironment } from "./asaasClient";
 import type { BillingCycle } from "./asaas";
 import { reconcileCheckout, type BillingUpdate } from "./billingEntitlements";
 import { hasPremiumAccess, lockTenantPlanUsage } from "./planLimits";
@@ -38,15 +38,13 @@ export async function currentSubscription(tenantId: number, db: Tx = prisma) {
 // The gateway owns the renewal schedule. Only an actual charge grants a period.
 export async function createAsaasCheckout(input: { tenantId: number; billingCycle: BillingCycle; acceptedAmount: number }) {
   const { tenantId, billingCycle } = input;
-  const amount = priceForCycle(billingCycle);
   const callback = requiredEnvironment("APP_URL").replace(/\/$/, "") + "/app/workspace";
   const externalReference = `taborflow-${tenantId}-${randomUUID()}`;
   return prisma.$transaction(async tx => {
     await lockTenantPlanUsage(tx, tenantId);
     const current = await currentSubscription(tenantId, tx);
-    if (input.acceptedAmount !== (current?.amount ?? amount)) {
-      throw new Error("The price has changed. Refresh and confirm the current price.");
-    }
+    const amount = current?.amount ?? priceForCycle(billingCycle);
+    if (input.acceptedAmount !== amount) throw new PriceChangedError();
     if (current) {
       if (current.status === "PENDING" && current.billingCycle === billingCycle) {
         return { id: current.asaasCheckoutId, url: current.checkoutUrl };

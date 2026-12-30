@@ -1,19 +1,31 @@
+import { useQuery } from "@apollo/client/react";
+import { PREMIUM_PRICES_QUERY } from "../graphql/queries/auth";
 import type { Locale } from "./i18n";
 
-export const premiumMonthlyPrice =
-  Number(import.meta.env.VITE_PREMIUM_MONTHLY_PRICE) || null;
-
-export const premiumAnnualPrice =
-  Number(import.meta.env.VITE_PREMIUM_ANNUAL_PRICE) || null;
+export function usePremiumPrices() {
+  // Keep billing controls available even when the public catalog cannot load.
+  const { data, loading, error, refetch } = useQuery<{
+    premiumPrices: { monthly: number | null; annual: number | null };
+  }>(PREMIUM_PRICES_QUERY, { fetchPolicy: "no-cache" });
+  const prices = loading || error ? null : data?.premiumPrices;
+  return {
+    monthly: prices?.monthly ?? null,
+    annual: prices?.annual ?? null,
+    loading,
+    refetch
+  };
+}
 
 export function formatPlanPrice(
   value: number | null,
-  locale: Locale
+  locale: Locale,
+  loading: boolean
 ) {
   if (value === null) {
+    if (loading) return locale === "pt-BR" ? "Carregando preço…" : "Loading price…";
     return locale === "pt-BR"
-      ? "Preço em definição"
-      : "Pricing to be announced";
+      ? "Preço indisponível"
+      : "Price unavailable";
   }
 
   return new Intl.NumberFormat(locale, {

@@ -71,6 +71,12 @@ export const ME_QUERY = gql`
   }
 `;
 
+export const PREMIUM_PRICES_QUERY = gql`
+  query PremiumPrices {
+    premiumPrices { monthly annual }
+  }
+`;
+
 export const WORKSPACE_BILLING_QUERY = gql`
   query WorkspaceBilling {
     me {
@@ -109,10 +115,12 @@ export const CREATE_PREMIUM_PIX_PAYMENT_MUTATION = gql`
   mutation CreatePremiumPixPayment(
     $billingCycle: String!
     $cpfCnpj: String!
+    $amount: Float!
   ) {
     createPremiumPixPayment(
       billingCycle: $billingCycle
       cpfCnpj: $cpfCnpj
+      acceptedAmount: $amount
     ) {
       id
       encodedImage

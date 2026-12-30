@@ -9,6 +9,7 @@ import {
   useMutation,
   useQuery
 } from "@apollo/client/react";
+import { CombinedGraphQLErrors } from "@apollo/client/errors";
 import {
   ArrowRight,
   CalendarDays,
@@ -35,11 +36,7 @@ import {
   PREMIUM_PAYMENT_STATUS_QUERY
 } from "../graphql/queries/auth";
 import { useI18n } from "../lib/i18n";
-import {
-  formatPlanPrice,
-  premiumAnnualPrice,
-  premiumMonthlyPrice
-} from "../lib/plans";
+import { formatPlanPrice, usePremiumPrices } from "../lib/plans";
 
 type WorkspaceQueryData = {
   me: {
@@ -101,6 +98,7 @@ type PaymentStatusData = {
 
 export default function Workspace() {
   const { locale, tr } = useI18n();
+  const prices = usePremiumPrices();
   const [searchParams] =
     useSearchParams();
   const checkoutResult =
@@ -154,7 +152,8 @@ export default function Workspace() {
     createCheckout,
     {
       loading: creatingCheckout,
-      error: checkoutError
+      error: checkoutError,
+      reset: resetCheckout
     }
   ] = useMutation<CheckoutMutationData>(
     CREATE_PREMIUM_CHECKOUT_MUTATION
@@ -163,7 +162,8 @@ export default function Workspace() {
     createPixPayment,
     {
       loading: creatingPix,
-      error: pixError
+      error: pixError,
+      reset: resetPix
     }
   ] =
     useMutation<PixPaymentMutationData>(
@@ -320,11 +320,12 @@ export default function Workspace() {
   }
 
   const selectedPrice = subscription?.amount ?? (
-    billingCycle === "MONTHLY"
-      ? premiumMonthlyPrice
-      : premiumAnnualPrice
+    billingCycle === "MONTHLY" ? prices.monthly : prices.annual
   );
-  const formattedPrice = formatPlanPrice(selectedPrice, locale);
+  const formattedPrice = formatPlanPrice(selectedPrice, locale, prices.loading);
+  const paymentError = paymentMethod === "CARD" ? checkoutError : pixError;
+  const priceChanged = CombinedGraphQLErrors.is(paymentError) &&
+    paymentError.errors.some(error => error.extensions?.code === "PRICE_CHANGED");
   const renewalAccepted = acceptedRenewal?.billingCycle === billingCycle
     && acceptedRenewal.amount === selectedPrice;
   const selectionLocked = creatingCheckout || creatingPix || waitingForCard || !!pixPayment;
@@ -444,16 +445,18 @@ export default function Workspace() {
   };
 
   const handlePixPayment = async () => {
+    if (selectedPrice === null) return;
     setCancellation(null);
     const result =
       await createPixPayment({
         variables: {
           billingCycle,
+          amount: selectedPrice,
           cpfCnpj
         }
-      });
+      }).catch(() => null); // The mutation exposes the error through pixError.
     const payment =
-      result.data
+      result?.data
         ?.createPremiumPixPayment;
 
     if (payment) {
@@ -782,9 +785,7 @@ export default function Workspace() {
                             `Your card is billed automatically at ${formattedPrice} ${period}.`
                           )}
                         </p>
-                      ) : selectedPrice === null ? (
-                        <p>{tr("Assinatura indisponível no momento.", "Subscriptions are currently unavailable.")}</p>
-                      ) : (
+                      ) : selectedPrice !== null && (
                         <label className="flex cursor-pointer items-start gap-3">
                           <input
                             type="checkbox"
@@ -905,6 +906,7 @@ export default function Workspace() {
                         canceling ||
                         (paymentMethod === "CARD" && !renewalAccepted) ||
                         selectedPrice === null ||
+                        priceChanged ||
                         waitingForCard ||
                         (paymentMethod ===
                           "PIX" &&
@@ -996,7 +998,27 @@ export default function Workspace() {
                   </div>
                 )}
 
-                {!isActive && (paymentMethod === "CARD" ? checkoutError : pixError) && (
+                {!isActive && (priceChanged || (selectedPrice === null && !prices.loading)) ? (
+                  <div role="alert" className="mt-4 rounded-xl border border-orange-200 bg-white/70 p-4 text-sm text-slate-700">
+                    {priceChanged
+                      ? tr("O preço mudou. Confira o novo valor antes de continuar.", "The price changed. Review it before continuing.")
+                      : tr("Não foi possível consultar o preço.", "We couldn't load the price.")}
+                    <button
+                      type="button"
+                      disabled={prices.loading}
+                      className="ml-2 font-semibold underline"
+                      onClick={() => {
+                        setAcceptedRenewal(null);
+                        resetCheckout();
+                        resetPix();
+                        // A pending checkout may have expired since this tab opened.
+                        void Promise.allSettled([prices.refetch(), refetch()]);
+                      }}
+                    >
+                      {tr("Atualizar preço", "Refresh price")}
+                    </button>
+                  </div>
+                ) : !isActive && paymentError && (
                   <div className="mt-4 flex gap-3 rounded-xl border border-orange-200 bg-white/70 p-4 text-sm text-slate-700">
                     <CreditCard size={19} className="mt-0.5 shrink-0 text-orange-600" />
                     <p>

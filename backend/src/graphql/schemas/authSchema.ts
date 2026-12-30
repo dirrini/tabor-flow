@@ -20,6 +20,11 @@ export const authSchema = `#graphql
     usage: WorkspacePlanUsage!
   }
 
+  type PremiumPrices {
+    monthly: Float
+    annual: Float
+  }
+
   type PremiumSubscription {
     id: ID!
     status: String!
@@ -61,6 +66,7 @@ export const authSchema = `#graphql
 
   extend type Query {
     me: User
+    premiumPrices: PremiumPrices!
     users: [User!]!
     premiumPaymentStatus(
       paymentId: String!
@@ -100,6 +106,7 @@ export const authSchema = `#graphql
     createPremiumPixPayment(
       billingCycle: String!
       cpfCnpj: String!
+      acceptedAmount: Float!
     ): PixPayment!
 
     createUser(
